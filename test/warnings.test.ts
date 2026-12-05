@@ -115,3 +115,46 @@ test("detects various dist/ gitignore patterns", async () => {
 
   await removeTempDir(testDir);
 }, 60000);  // builds a fixture - beyond bun's 5s default under load
+
+test("warns that an install-time script does not reach the built package", async () => {
+  const testDir = await createTempDir("warn-install-script");
+  await copyFixture("simple-lib", testDir);
+
+  const pkg = await readJSON(Path.join(testDir, "package.json"));
+  pkg.scripts = {...pkg.scripts, postinstall: "node scripts/postinstall.js", lint: "eslint ."};
+  await FS.writeFile(Path.join(testDir, "package.json"), JSON.stringify(pkg, null, 2));
+
+  const originalWarn = console.warn;
+  const warnings: string[] = [];
+  console.warn = (...args) => warnings.push(args.join(" "));
+
+  try {
+    await build(testDir);
+
+    const warning = warnings.find(w => w.includes("will not run for people who install"));
+    expect(warning).toContain(`"postinstall"`);
+    expect(warning).not.toContain("lint");
+    const distPkg = await readJSON(Path.join(testDir, "dist", "package.json"));
+    expect(distPkg.scripts).toBeUndefined();
+  } finally {
+    console.warn = originalWarn;
+    await removeTempDir(testDir);
+  }
+}, 60000);
+
+test("no install-script warning for a package without one", async () => {
+  const testDir = await createTempDir("no-install-script");
+  await copyFixture("simple-lib", testDir);
+
+  const originalWarn = console.warn;
+  const warnings: string[] = [];
+  console.warn = (...args) => warnings.push(args.join(" "));
+
+  try {
+    await build(testDir);
+    expect(warnings.some(w => w.includes("will not run for people who install"))).toBe(false);
+  } finally {
+    console.warn = originalWarn;
+    await removeTempDir(testDir);
+  }
+}, 60000);

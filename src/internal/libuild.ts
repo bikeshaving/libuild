@@ -1119,6 +1119,16 @@ export async function build(cwd: string, save: boolean = false): Promise<{distPk
     console.warn("   Run 'libuild build --save' to add publish protection, or manually add a prepublishOnly script");
   }
 
+  // dist/package.json carries no scripts: they name files of the project,
+  // which the package does not contain. For most scripts nobody notices; an
+  // install-time one is something the author expects to run for whoever
+  // installs the package, and it will not.
+  const installScripts = ["preinstall", "install", "postinstall"].filter((name) => pkg.scripts?.[name]);
+  if (installScripts.length > 0) {
+    console.warn(`⚠️  WARNING: ${installScripts.map((name) => `"${name}"`).join(", ")} in package.json scripts will not run for people who install this package`);
+    console.warn("   The built package.json has no scripts. Do the work at build time, or at runtime on first use");
+  }
+
   // Check if dist directory is gitignored
   const gitignorePath = Path.join(cwd, ".gitignore");
   if (await fileExists(gitignorePath)) {
