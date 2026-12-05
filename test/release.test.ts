@@ -90,7 +90,8 @@ test("formulaText covers the archives it is given and nothing else", () => {
   expect(formulaDescription("A vim clone written with TermDOM.")).toBe("Vim clone written with TermDOM");
   expect(formulaDescription("The fastest tool")).toBe("Fastest tool");
   expect(formulaDescription("Another tool")).toBe("Another tool");
-  expect(text).toContain('version "0.3.0"');
+  // Homebrew reads the version from the URL; stating it fails `brew audit`.
+  expect(text).not.toMatch(/^  version /m);
   expect(text).toContain('license "MIT"');
   expect(text).toContain('url "https://github.com/bikeshaving/dim/releases/download/v0.3.0/dim-0.3.0-darwin-arm64.tar.gz"');
   expect(text).toContain(`sha256 "${"a".repeat(64)}"`);

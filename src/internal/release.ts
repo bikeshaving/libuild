@@ -436,7 +436,8 @@ export function formulaText(input: FormulaInput): string {
   let text = `class ${formulaClassName(name)} < Formula\n`;
   if (input.description) text += `  desc ${ruby(formulaDescription(input.description))}\n`;
   text += `  homepage ${ruby(input.homepage)}\n`;
-  text += `  version ${ruby(input.version)}\n`;
+  // No `version` line: Homebrew reads it from the URL, and `brew audit`
+  // reports a stated one as redundant.
   if (input.license) text += `  license ${ruby(input.license)}\n`;
   text += "\n";
   text += os("on_macos", "darwin");
