@@ -2,6 +2,19 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.2.34] - 2026-12-05
+
+### Fixed
+- **An import of one entry from another is found by its file, and written from where the importing code lands.** The check went by the specifier's name and always wrote `./name.js`, which broke two ways, both found building Parkour:
+  - A file in a subdirectory named like an entry was taken for the entry: `./network.ts` inside `src/isolate/` became an import of `dist/network.js`, built from the unrelated `src/network.ts`. The build said nothing and linked the wrong module.
+  - An entry imported from a subdirectory (`../network.ts`) was not recognised, so it was bundled a second time and hoisted into `_chunks/`, taking its own `./address.js` import with it. From `_chunks/` that path names nothing, and the package failed to load with `ERR_MODULE_NOT_FOUND`.
+
+  An import is now an entry when it resolves to the entry's file, and its specifier is the path from the file the import ends up in: the dist root, `bin/` or `_chunks/`. Each entry's code is in `dist` once, in its own file, so a package that got chunks only from this bug no longer has a `_chunks/` directory. The same applies to the CommonJS build.
+- **A `bin` field naming a `.ts` source points at the built `.js`.** `"bin": {"tool": "bin/tool.ts"}` kept its extension in `dist/package.json`, which named a file that was not there.
+
+### Added
+- **The build warns when `package.json` has an install-time script.** The built `package.json` has no `scripts`, so a `preinstall`, `install` or `postinstall` in the root never runs for whoever installs the package. That is unchanged; the build now says so.
+
 ## [0.2.33] - 2026-11-09
 
 ### Changed
