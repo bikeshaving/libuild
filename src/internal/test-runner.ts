@@ -681,7 +681,24 @@ const require = __libuild_node_module.createRequire(import.meta.url);
     absWorkingDir: outDir,
     bundle: true,
     format: "esm",
-    outfile: outPath,
+    // On node, bun and deno a dynamic import becomes a file of its own. In a
+    // single file esbuild turns every module behind an `import()` into a
+    // function that is awaited by its importers; when those modules import
+    // each other in a circle and one of them has a top-level await, each
+    // waits on the other and the `import()` never settles - the test hangs
+    // until the timeout. As separate files the runtime links them as the
+    // ES modules they are. A file without `import()` still builds to one
+    // file. A browser bundle is served as a single script, so it stays one.
+    ...(isBrowser
+      ? { outfile: outPath }
+      : {
+        outdir: outDir,
+        entryNames: `bundle-${platform}${suffix}`,
+        // Per shard: shards share outDir and build at the same time.
+        chunkNames: `bundle-${platform}${suffix}-chunks/[name]-[hash]`,
+        splitting: true,
+        metafile: true,
+      }),
     // Coverage is recorded against the bundle; the map is what carries it
     // back to the source lines.
     sourcemap,
@@ -726,16 +743,20 @@ const require = __libuild_node_module.createRequire(import.meta.url);
     logLevel: "warning",
   };
 
-  await esbuildBuild(buildOptions);
+  const built = await esbuildBuild(buildOptions);
   if (sourcemap) {
-    // esbuild writes sources relative to outDir, which sits in a temp dir
-    // far from the project; a coverage writer given "../../../../src/x.ts"
-    // mangles the relative path it prints. Absolute sources leave every
-    // tool downstream to compute its own.
-    const mapPath = `${outPath}.map`;
-    const map = JSON.parse(await FS.readFile(mapPath, "utf-8"));
-    map.sources = map.sources.map((source: string) => Path.resolve(outDir, source));
-    await FS.writeFile(mapPath, JSON.stringify(map));
+    // esbuild writes sources relative to the built file, which sits in a
+    // temp dir far from the project; a coverage writer given
+    // "../../../../src/x.ts" mangles the relative path it prints. Absolute
+    // sources leave every tool downstream to compute its own.
+    const mapPaths = built.metafile
+      ? Object.keys(built.metafile.outputs).filter((output) => output.endsWith(".map")).map((output) => Path.resolve(outDir, output))
+      : [`${outPath}.map`];
+    for (const mapPath of mapPaths) {
+      const map = JSON.parse(await FS.readFile(mapPath, "utf-8"));
+      map.sources = map.sources.map((source: string) => Path.resolve(Path.dirname(mapPath), source));
+      await FS.writeFile(mapPath, JSON.stringify(map));
+    }
   }
 
   return outPath;
@@ -1559,6 +1580,7 @@ async function reportCoverage(cwd: string, coverageDir: string, coverage: { repo
     "--exclude=**/entry-*.ts",
     "--exclude=**/litest-shim.ts",
     "--exclude=**/bundle-*.js",
+    "--exclude=**/bundle-*-chunks/**",
     "--exclude=**/*.{test,spec}.{js,jsx,ts,tsx,mjs,cjs,mts,cts}",
     "--exclude=**/{test,tests,__tests__}/**",
     "--exclude=**/*.d.ts",

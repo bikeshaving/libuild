@@ -1716,3 +1716,47 @@ if (playwrightDir) test("a browser test file can hold <!-- and <script in one st
 
   await removeTempDir(projDir);
 }, 120000);
+
+test("a dynamic import of a module in an import cycle settles when a shared module awaits at top level", async () => {
+  // dim's tests/syntax.test.ts: a static import of a module with a top-level
+  // await, and inside one test an `await import()` of a module that imports
+  // it and sits in a circle of imports. Bundled into one file, esbuild's
+  // wrappers for the circle await each other and the import never settles.
+  const testDir = await createTempDir("dynamic-import-cycle");
+  const projDir = Path.join(testDir, "proj");
+  const outDir = Path.join(testDir, "out");
+  await FS.mkdir(Path.join(projDir, "src"), {recursive: true});
+  await FS.mkdir(Path.join(projDir, "test"), {recursive: true});
+  await FS.mkdir(outDir, {recursive: true});
+  await FS.writeFile(Path.join(projDir, "src", "syntax.ts"),
+    'await Promise.resolve();\nexport const syntax = "syntax";\n');
+  await FS.writeFile(Path.join(projDir, "src", "editor.ts"),
+    'import {syntax} from "./syntax.ts";\nimport {screen} from "./screen.ts";\nexport const editor = () => "editor " + syntax + " " + screen();\n');
+  await FS.writeFile(Path.join(projDir, "src", "screen.ts"),
+    'import {editor} from "./editor.ts";\nexport const screen = () => "screen " + typeof editor;\n');
+  const testFile = Path.join(projDir, "test", "a.test.ts");
+  await FS.writeFile(testFile, [
+    'import assert from "node:assert/strict";',
+    'import {test} from "node:test";',
+    'import {syntax} from "../src/syntax.ts";',
+    'test("static", () => { assert.equal(syntax, "syntax"); });',
+    'test("dynamic", async () => {',
+    '  const {editor} = await import("../src/editor.ts");',
+    '  assert.equal(editor(), "editor syntax screen function");',
+    '});',
+    '',
+  ].join("\n"));
+
+  for (const [platform, command, args] of [
+    ["node", "node", ["--test"]],
+    ["bun", "bun", ["test"]],
+  ] as const) {
+    const bundle = await bundleTests([testFile], platform, outDir, projDir);
+    const run = spawnSync(command, [...args, bundle], {cwd: outDir, encoding: "utf-8", timeout: 20000});
+    expect(run.error).toBeUndefined();
+    expect(run.status).toBe(0);
+    expect(`${run.stdout}${run.stderr}`).toMatch(/pass 2|2 pass/);
+  }
+
+  await removeTempDir(testDir);
+}, 60000);
