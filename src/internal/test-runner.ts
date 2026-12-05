@@ -17,6 +17,7 @@ import { packageTypeRefusalMessage } from "./libuild.ts";
 import { LITEST_GUARD, LITEST_MARKER } from "../plugins/litest.ts";
 import { createRequire } from "module";
 import { fileURLToPath } from "url";
+import { assetImportsPlugin } from "../plugins/assets.ts";
 
 // ---------------------------------------------------------------------------
 // Color output. Zero-config, following the de-facto conventions: honor NO_COLOR
@@ -724,8 +725,8 @@ const require = __libuild_node_module.createRequire(import.meta.url);
     // at genuine top level. The stubs throw if ever actually evaluated - which
     // the browser branch never does.
     ...(isBrowser
-      ? { plugins: [makeBrowserStubPlugin(resolveLibuildDir(cwd)), makeSourcePlugin(litestSpecifier, false)] }
-      : { packages: "external" as const, plugins: [makeSourcePlugin(litestSpecifier, true)] }),
+      ? { plugins: [assetImportsPlugin({root: cwd, mode: "source"}), makeBrowserStubPlugin(resolveLibuildDir(cwd)), makeSourcePlugin(litestSpecifier, false)] }
+      : { packages: "external" as const, plugins: [assetImportsPlugin({root: cwd, mode: "source"}), makeSourcePlugin(litestSpecifier, true)] }),
     // Inject require shim for node/bun to handle CJS deps like expect/chalk
     ...(isBrowser ? {} : { banner: { js: requireShim } }),
     // Define for dead code elimination; on node/bun also redirect the three
