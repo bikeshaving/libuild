@@ -22,7 +22,7 @@ import * as OS from "os";
 import * as Path from "path";
 import {spawn} from "child_process";
 import {assetRefusal} from "../plugins/assets.ts";
-import {repoSlugFrom} from "./libuild.ts";
+import {isPrerelease, repoSlugFrom} from "./libuild.ts";
 import {bunShebangFlags, unsafeFlag} from "./shebang.ts";
 
 /** Where binaries, archives and the formula go: beside dist/, never in it. */
@@ -143,18 +143,39 @@ export interface EmbeddedFile {
   dependency: boolean;
 }
 
-/** The directory of the nearest package.json with a name, at or above `file`. */
-async function packageRoot(file: string, fallback: string): Promise<string> {
+/** The nearest package.json with a name, at or above `file`: its directory and that name. */
+async function packageOf(file: string): Promise<{dir: string; name: string} | null> {
   for (let dir = Path.dirname(file); dir !== Path.dirname(dir); dir = Path.dirname(dir)) {
     const text = await FS.readFile(Path.join(dir, "package.json"), "utf-8").catch(() => null);
     if (text === null) continue;
     try {
-      if (typeof JSON.parse(text).name === "string") return dir;
+      const name = JSON.parse(text).name;
+      if (typeof name === "string") return {dir, name};
     } catch {
       // Unreadable manifest: keep looking upward.
     }
   }
-  return fallback;
+  return null;
+}
+
+async function packageRoot(file: string, fallback: string): Promise<string> {
+  return (await packageOf(file))?.dir ?? fallback;
+}
+
+/**
+ * How a file is named in the list of what a binary embeds. The list is
+ * published beside the archive, so it never carries a path of the machine
+ * that built it: a file of the project is named from the project's root,
+ * and a file of another package as "<package>/<path within it>", wherever
+ * that package happens to be installed.
+ */
+async function listedPath(file: string, root: string): Promise<string> {
+  const slashes = (path: string): string => path.split(Path.sep).join("/");
+  const owner = await packageOf(file);
+  if (owner !== null && owner.dir !== root) return `${owner.name}/${slashes(Path.relative(owner.dir, file))}`;
+  const relative = Path.relative(root, file);
+  if (!relative.startsWith("..") && !Path.isAbsolute(relative)) return slashes(relative);
+  return Path.basename(file);
 }
 
 /**
@@ -196,7 +217,7 @@ export async function checkEmbeddedFiles(
       const specifier = imported.original ?? "./";
       const asWritten = await assetRefusal(specifier, file, importerPackage);
       const refusal = asWritten === null ? null : (await assetRefusal("./", file, importerPackage)) === null ? null : asWritten;
-      const shown = Path.relative(root, file).split(Path.sep).join("/");
+      const shown = await listedPath(file, root);
       if (refusal !== null) {
         refusals.push(`${Path.relative(root, importer).split(Path.sep).join("/")}: ${refusal}`);
         continue;
@@ -388,6 +409,15 @@ export interface FormulaInput {
   checksums: Record<string, string>;
 }
 
+/**
+ * Homebrew's audit rejects a desc that starts with an article or ends with
+ * a period; a package.json description usually has both.
+ */
+export function formulaDescription(description: string): string {
+  const text = description.trim().replace(/\.$/, "").replace(/^(an?|the)\s+/i, "");
+  return text === "" ? text : text[0].toUpperCase() + text.slice(1);
+}
+
 /** The text of the Homebrew formula. Exported for unit tests. */
 export function formulaText(input: FormulaInput): string {
   const name = unscopedName(input.name);
@@ -404,7 +434,7 @@ export function formulaText(input: FormulaInput): string {
   const main = input.bins.includes(name) ? name : input.bins[0];
 
   let text = `class ${formulaClassName(name)} < Formula\n`;
-  if (input.description) text += `  desc ${ruby(input.description.trim().replace(/\.$/, ""))}\n`;
+  if (input.description) text += `  desc ${ruby(formulaDescription(input.description))}\n`;
   text += `  homepage ${ruby(input.homepage)}\n`;
   text += `  version ${ruby(input.version)}\n`;
   if (input.license) text += `  license ${ruby(input.license)}\n`;
@@ -465,6 +495,17 @@ export async function formula(cwd: string): Promise<void> {
     bins,
     checksums,
   });
+  // Things Homebrew or a tap's maintainer will object to, said here first.
+  if (isPrerelease(pkg.version)) {
+    console.warn(`⚠️  WARNING: ${pkg.version} is a prerelease. A tap's formula is what 'brew install' gives everyone; keep this one out of it unless that is meant`);
+  }
+  const desc = pkg.description ? formulaDescription(pkg.description) : "";
+  if (desc === "") {
+    console.warn(`⚠️  WARNING: package.json has no description, so the formula has no desc; 'brew audit' requires one`);
+  } else if (desc.length > 80) {
+    console.warn(`⚠️  WARNING: the formula's desc is ${desc.length} characters; 'brew audit' allows 80. Shorten package.json's description`);
+  }
+
   await FS.writeFile(Path.join(buildDir, `${name}.rb`), text);
   await writeChecksums(buildDir);
 

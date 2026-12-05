@@ -2,6 +2,12 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.2.37] - 2026-12-05
+
+### Fixed
+- **The list of files a binary embeds no longer carries paths of the machine that built it.** `libuild compile` named a dependency's file by its path from the project, which for a `node_modules` reached through a symbolic link was an absolute path, user name included, in a list that `libuild archive` puts beside the archive for publishing. A dependency's file is now named `<package>/<path within the package>`, wherever the package is installed; a project file is named from the project root as before. Found on dim's trial, before any release used the list.
+- **`libuild formula` writes a `desc` that passes `brew audit`.** A leading "A", "An" or "The" is dropped, as the trailing period already was: `A vim clone written with TermDOM.` becomes `Vim clone written with TermDOM`. It warns when the description is missing or over 80 characters, and when the version is a prerelease, which a tap would hand to everyone.
+
 ## [0.2.36] - 2026-12-05
 
 ### Added

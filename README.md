@@ -280,6 +280,7 @@ Compiles each bin into a standalone binary with `bun build --compile`:
 - Output is `build/<target>/<name>`, outside `dist/`, which is what npm gets. Compiled from the bin's source, so dependencies are inside the binary.
 - Files brought in with `{type: "file"}` are embedded, and so are the contents of JSON and text imports. Before compiling, libuild reads Bun's own report of the bundle and refuses any such file that is not inside the package of the module importing it (or the package its import names), or that is a dotfile - a dependency cannot have `../../.env` compiled into your binary. What is embedded is printed, and written to `build/<target>/<name>.files.txt`.
 - Needs Bun on PATH.
+- Signing is yours, between `compile` and `archive`. On macOS a Bun binary signed with the hardened runtime needs the JIT entitlements (`com.apple.security.cs.allow-jit` and its companions) or it crashes at start.
 
 ### `libuild archive`
 Packs what is in `build/<target>/` as `build/<name>-<version>-<target>.tar.gz` and writes `build/SHA256SUMS`:
@@ -288,7 +289,7 @@ Packs what is in `build/<target>/` as `build/<name>-<version>-<target>.tar.gz` a
 
 ### `libuild formula`
 Writes `build/<name>.rb`, a Homebrew formula for the archives in `build/`:
-- Description, homepage, license, version and repository come from `package.json`.
+- Description, homepage, license, version and repository come from `package.json`. A leading article and a trailing period are dropped from the description, as `brew audit` requires; it warns when the result is over 80 characters, and when the version is a prerelease.
 - Downloads point at GitHub release assets of the `repository`, under the tag `v<version>`.
 - It covers the platforms it finds archives for and prints which; it never compiles. Checking that a release has every platform it should is the release workflow's job.
 - The formula's test runs `<name> --version` and expects the package version, so a bin should print it - import it (`import pkg from "../package.json" with {type: "json"}`), since a binary has no `package.json` beside it.

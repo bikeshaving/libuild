@@ -3,7 +3,7 @@ import * as FS from "fs/promises";
 import * as Path from "path";
 import {spawnSync} from "child_process";
 import {build, isPrerelease} from "../src/internal/libuild.ts";
-import {archive, checkEmbeddedFiles, compile, formula, formulaClassName, formulaText, hostTarget, normalizeTarget} from "../src/internal/release.ts";
+import {archive, checkEmbeddedFiles, compile, formula, formulaClassName, formulaDescription, formulaText, hostTarget, normalizeTarget} from "../src/internal/release.ts";
 import {bunShebangFlags, unsafeFlag} from "../src/internal/shebang.ts";
 import {createTempDir, removeTempDir} from "./test-utils.ts";
 
@@ -86,7 +86,10 @@ test("formulaText covers the archives it is given and nothing else", () => {
     checksums: {"darwin-arm64": "a".repeat(64), "linux-x64": "b".repeat(64)},
   });
   expect(text).toContain("class Dim < Formula");
-  expect(text).toContain('desc "A \\"vim\\" clone"');
+  expect(text).toContain('desc "\\"vim\\" clone"');
+  expect(formulaDescription("A vim clone written with TermDOM.")).toBe("Vim clone written with TermDOM");
+  expect(formulaDescription("The fastest tool")).toBe("Fastest tool");
+  expect(formulaDescription("Another tool")).toBe("Another tool");
   expect(text).toContain('version "0.3.0"');
   expect(text).toContain('license "MIT"');
   expect(text).toContain('url "https://github.com/bikeshaving/dim/releases/download/v0.3.0/dim-0.3.0-darwin-arm64.tar.gz"');
@@ -227,7 +230,9 @@ test("checkEmbeddedFiles: a dependency's own files pass and are marked; dotfiles
     "data/a.txt": {},
     "node_modules/dep/runtime.wasm": {},
   }}, testDir);
-  expect(files.map((file) => file.path)).toEqual(["data/a.txt", "node_modules/dep/runtime.wasm"]);
+  // A dependency's file is named by its package, not by where it is on this machine.
+  expect(files.map((file) => file.path)).toEqual(["data/a.txt", "dep/runtime.wasm"]);
+  expect(files.map((file) => file.dependency)).toEqual([false, false]);
 
   let message = "";
   try {
