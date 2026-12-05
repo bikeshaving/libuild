@@ -597,3 +597,30 @@ test("--save writes no main/module/types when there is no main entry", async () 
     await removeTempDir(testDir);
   }
 });
+
+test("a bin field naming the TypeScript source points at the built file", async () => {
+  const testDir = await createTempDir("bin-ts-extension");
+
+  await FS.writeFile(
+    Path.join(testDir, "package.json"),
+    JSON.stringify({
+      name: "bin-ts-extension-test",
+      version: "1.0.0",
+      type: "module",
+      private: true,
+      bin: {tool: "bin/tool.ts"},
+    }, null, 2)
+  );
+  await FS.mkdir(Path.join(testDir, "src"), {recursive: true});
+  await FS.mkdir(Path.join(testDir, "bin"), {recursive: true});
+  await FS.writeFile(Path.join(testDir, "src", "index.ts"), `export const value = 1;\n`);
+  await FS.writeFile(Path.join(testDir, "bin", "tool.ts"), `console.log("tool");\n`);
+
+  await build(testDir, false);
+
+  const distPkg = JSON.parse(await FS.readFile(Path.join(testDir, "dist", "package.json"), "utf-8"));
+  expect(distPkg.bin).toEqual({tool: "bin/tool.js"});
+  await FS.access(Path.join(testDir, "dist", distPkg.bin.tool));
+
+  await removeTempDir(testDir);
+}, 60000);

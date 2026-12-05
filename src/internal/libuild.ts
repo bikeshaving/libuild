@@ -709,6 +709,7 @@ function transformBinPaths(value: any): any {
     //   (./)(dist/)*src/x     -> x
     //   (./)(dist/)*bin/x     -> bin/x
     //   (./)(dist/)*x         -> x
+    //   x.ts, x.tsx           -> x.js
     const match = value.match(/^(?:\.\/)?((?:dist\/)+)?(.*)$/);
     if (match && match[2].length > 0) {
       let rest = match[2];
@@ -717,7 +718,9 @@ function transformBinPaths(value: any): any {
       } else if (rest.startsWith("src/") && rest.length > "src/".length) {
         rest = rest.slice("src/".length);
       }
-      return rest;
+      // A bin named by its source ("bin/cli.ts", run directly during
+      // development) is built to .js like any other.
+      return rest.replace(/\.tsx?$/, ".js");
     }
     return value;
   } else if (typeof value === "object" && value !== null) {
