@@ -2,6 +2,20 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.2.36] - 2026-12-05
+
+### Added
+- **File imports: `import path from "./logo.png" with {type: "file"}`.** The import gives the file's path as a string. It is the attribute Bun understands, so one line works from source under Bun, in a Bun-compiled binary, and in what libuild builds: `libuild build` copies the file to `dist/_assets/` and the import becomes its path there, from the dist root, `bin/` or `_chunks/`, in both the ESM and CommonJS builds; `libuild test` gives the path of the original on node, bun and deno. A dependency's file is named by package path (`"web-tree-sitter/web-tree-sitter.wasm"`) and is not copied. There is no glob form: for a directory, generate a module with one import per file. Source using the attribute does not run directly on Node.
+- **A build only takes files from inside the project.** A file import must resolve, after following symbolic links, to a file inside the project or inside the package its specifier names, and not to a dotfile or anything under a dot-directory; otherwise the build fails. The build prints each file it copied, with size and SHA-256.
+- **`libuild compile [target...]`** compiles each bin whose source starts with a Bun shebang into a standalone binary at `build/<target>/<name>`, with `bun build --compile`. No target means this machine; `--all` means darwin and linux on arm64 and x64. Flags on the shebang (`#!/usr/bin/env -S bun --smol`) are compiled in. Before compiling it reads Bun's own report of the bundle and refuses any embedded file - file, JSON or text import - that is outside the package of the module importing it, so a dependency cannot have a file from the machine compiled into the binary. The list of embedded files is printed and written beside the binary.
+- **`libuild archive`** packs the binaries in `build/<target>/` as `<name>-<version>-<target>.tar.gz` with `SHA256SUMS`. It runs after signing, on the machine that signed, and packs whatever binaries are there.
+- **`libuild formula`** writes a Homebrew formula for the archives in `build/`, from `package.json` alone: downloads are the GitHub release assets under the tag `v<version>`, and its test runs `<name> --version`. It covers the platforms it finds and says which.
+
+### Changed
+- **A bin whose source shebang names Bun runs under Bun or says it needs it.** Its launcher used to fall back to node, where code written for Bun fails with an import error. It now runs `bun` with the shebang's flags, and without Bun prints `<name> needs Bun to run`. Bins with a node shebang or none are unchanged.
+- **A prerelease version is published under npm's `next` tag.** `libuild publish` and `libuild stage` add `--tag next` when the version has a suffix (`1.0.0-rc.1`), so it does not become what `npm install` gives everyone. A `--tag` given by hand wins.
+- **A relative JSON import from outside the project fails the build.** JSON is bundled contents and all, so it is held to the same rule as a file import. A project that imports JSON from above its own root, as a workspace package might, has to copy or generate it inside.
+
 ## [0.2.35] - 2026-12-05
 
 ### Fixed
