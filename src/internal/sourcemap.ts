@@ -44,3 +44,80 @@ export async function rootSourcesInDist(distDir: string): Promise<void> {
     await FS.writeFile(mapPath, JSON.stringify(map));
   }
 }
+
+const BASE64 = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+/** Reads the VLQ value at the start of a segment: its value and its length. */
+function decodeVLQ(segment: string): [value: number, length: number] {
+  let value = 0;
+  let shift = 0;
+  let length = 0;
+  for (;;) {
+    const digit = BASE64.indexOf(segment[length++]);
+    value += (digit & 31) * 2 ** shift;
+    shift += 5;
+    if (!(digit & 32)) break;
+  }
+  return [value % 2 ? -(value - 1) / 2 : value / 2, length];
+}
+
+function encodeVLQ(value: number): string {
+  let rest = value < 0 ? -value * 2 + 1 : value * 2;
+  let encoded = "";
+  do {
+    const digit = rest % 32;
+    rest = Math.floor(rest / 32);
+    encoded += BASE64[rest > 0 ? digit | 32 : digit];
+  } while (rest > 0);
+  return encoded;
+}
+
+/**
+ * Text replaced inside a line of a built file after esbuild wrote it. `line`
+ * is zero-based; `column` is where the replacement ends in the edited line;
+ * `delta` is how much longer the replacement is than what it replaced.
+ */
+export interface ColumnEdit {
+  line: number;
+  column: number;
+  delta: number;
+}
+
+/**
+ * A replacement that changes the length of a line moves the code after it on
+ * that line, so the mappings after it move by the same count. Edits on one
+ * line must be given in the order they were applied.
+ */
+export async function shiftSourceMapColumns(jsPath: string, edits: ColumnEdit[]): Promise<void> {
+  if (edits.every((edit) => edit.delta === 0)) return;
+  const mapPath = `${jsPath}.map`;
+  const text = await FS.readFile(mapPath, "utf-8").catch(() => null);
+  if (text === null) return;
+  const map = JSON.parse(text);
+  const lines: string[] = map.mappings.split(";");
+  const editsByLine = new Map<number, ColumnEdit[]>();
+  for (const edit of edits) {
+    editsByLine.set(edit.line, [...(editsByLine.get(edit.line) ?? []), edit]);
+  }
+  for (const [line, lineEdits] of editsByLine) {
+    if (!lines[line]) continue;
+    // A segment starts with its generated column, written as the distance
+    // from the previous segment's; the rest of the segment is untouched.
+    let before = 0;
+    let after = 0;
+    lines[line] = lines[line].split(",").map((segment) => {
+      const [distance, length] = decodeVLQ(segment);
+      before += distance;
+      let column = before;
+      for (const edit of lineEdits) {
+        // Each edit's column is in the line as that edit left it.
+        if (column >= edit.column - edit.delta) column += edit.delta;
+      }
+      const encoded = encodeVLQ(column - after) + segment.slice(length);
+      after = column;
+      return encoded;
+    }).join(",");
+  }
+  map.mappings = lines.join(";");
+  await FS.writeFile(mapPath, JSON.stringify(map));
+}

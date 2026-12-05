@@ -1324,12 +1324,6 @@ export async function build(cwd: string, save: boolean = false): Promise<{distPk
     // ESM build - build src and bin entries separately to different output directories
     console.info(`  Building ${entryPoints.length} entries (ESM)...`);
 
-    // Get entry point names for external resolution
-    const srcEntryNames = srcEntryPoints.map(path => {
-      const name = Path.basename(path, Path.extname(path));
-      return name;
-    });
-
     const binEntryNames = binEntryPoints.map(path => {
       const name = Path.basename(path, Path.extname(path));
       return name;
@@ -1337,7 +1331,6 @@ export async function build(cwd: string, save: boolean = false): Promise<{distPk
 
     // Build all ESM entries (src + bin) in a single batch
     const allESMEntryPoints = [...srcEntryPoints, ...binEntryPoints];
-    const allEntryNames = [...srcEntryNames, ...binEntryNames];
 
     if (allESMEntryPoints.length > 0) {
       const esm = await esbuildBuild({
@@ -1361,7 +1354,7 @@ export async function build(cwd: string, save: boolean = false): Promise<{distPk
         plugins: [
           litestStripPlugin(),
           externalEntrypointsPlugin({
-            entryNames: allEntryNames,
+            entries: allESMEntryPoints.map(p => ({source: p, out: flatOut(p)})),
             outputExtension: ".js"
           }),
           // Generate TypeScript declarations for src entries
@@ -1446,7 +1439,7 @@ export async function build(cwd: string, save: boolean = false): Promise<{distPk
             plugins: [
               litestStripPlugin(),
               externalEntrypointsPlugin({
-                entryNames: srcEntryNames,
+                entries: srcEntryPoints.map(p => ({source: p, out: flatOut(p)})),
                 outputExtension: ".cjs"
               })
             ],
