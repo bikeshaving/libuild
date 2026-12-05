@@ -38,7 +38,7 @@ libuild publish
 ### Entry Points
 - **Library modules**: All top-level `.js`/`.ts` files in `src/` (excluding `_` prefixed files)
 - **Workers**: A `src/<name>.worker.ts` is built to `dist/<name>.worker.js` but left out of `exports`. It is for code that is loaded by file path - `new Worker(new URL("./decode.worker.js", import.meta.url), {type: "module"})` - which never goes through the exports map, so there is nothing to make public. ESM only.
-- **CLI binaries**: Any file referenced in `package.json` `bin` field gets compiled to standalone executable
+- **CLI binaries**: Files in `bin/` are built to `dist/bin/` with a launcher line that picks the runtime. `libuild compile` makes standalone binaries of the ones written for Bun
 - **UMD builds**: If `src/umd.ts` exists, creates browser-compatible UMD build
 
 ### Output Structure
@@ -51,6 +51,24 @@ libuild publish
 - **Code splitting**: Dynamic imports create chunks in `dist/_chunks/`
 - **Source maps**: each built file gets a `.map` next to it, so `node --enable-source-maps` points stack traces at the `.ts` line. The output itself is not minified, so it can be read and patched. The maps leave out the source text, which keeps the package small.
 - **Clean package.json**: Optimized for consumers (no dev scripts)
+
+### File Imports
+```ts
+import grammar from "../grammars/c.wasm" with {type: "file"};
+import {readFileSync} from "node:fs";
+
+const bytes = readFileSync(grammar);
+```
+An import with `{type: "file"}` gives the file's path as a string; nothing is read until the program reads it. It is the attribute Bun understands, so the same line runs from source under Bun and in a Bun-compiled binary. Node does not understand it, so source using it runs on Node only once built.
+
+- **In `libuild build`**, the file is copied to `dist/_assets/<name>-<hash>.<ext>` and the import becomes its path there, from wherever the importing code ends up. Both the ESM and the CommonJS build read it.
+- **In `libuild test`**, the import is the path of the original file. Browser platforms have no disk, and a file import fails the bundle there.
+- **A file of a dependency** is named by package path - `import runtime from "web-tree-sitter/web-tree-sitter.wasm" with {type: "file"}` - and is not copied: the dependency stays a dependency, and the built code asks where it is installed.
+- **What a build will take**: a file inside the project, or inside the package its specifier names, that is not a dotfile or under a dot-directory. Symbolic links are followed first. Anything else fails the build, so a stray `../../.env` cannot end up in a published package. Relative JSON imports, whose contents are bundled, are held to the same rule.
+- **The build lists every file it copied**, with size and SHA-256.
+- TypeScript needs to be told what such an import is, as it does under `tsc`: `declare module "*.wasm" { const path: string; export default path; }` in a `.d.ts`, or Bun's types.
+- A `.json` file is the exception: TypeScript ignores the attribute and types the import as the JSON's contents, and a `declare module "*.json"` does not override a file it can resolve. Cast it (`path as unknown as string`), or give the file another extension.
+- There is no glob form. For a directory of files, generate a module with one import per file.
 
 ### Format Control
 - **ESM-only**: Remove the `main` field from package.json to skip CommonJS builds
@@ -253,6 +271,28 @@ Builds and publishes to npm:
 - Runs full build with --save
 - Warns if root package.json is not private
 - Publishes from dist directory with clean package.json
+- A version with a suffix (`1.0.0-rc.1`) goes out under npm's `next` tag, not `latest`, unless you pass `--tag`
+
+### `libuild compile [target...]`
+Compiles each bin into a standalone binary with `bun build --compile`:
+- A bin is compiled when its source starts with a Bun shebang (`#!/usr/bin/env bun`). Flags on that line (`#!/usr/bin/env -S bun --smol`) are compiled in, and the bin built for npm runs Bun with the same flags; without Bun installed it says so instead of failing in node.
+- With no target, compiles for this machine. `--all` compiles for darwin and linux on arm64 and x64; or name targets (`linux-x64`, `darwin-arm64`, `linux-x64-musl`).
+- Output is `build/<target>/<name>`, outside `dist/`, which is what npm gets. Compiled from the bin's source, so dependencies are inside the binary.
+- Files brought in with `{type: "file"}` are embedded, and so are the contents of JSON and text imports. Before compiling, libuild reads Bun's own report of the bundle and refuses any such file that is not inside the package of the module importing it (or the package its import names), or that is a dotfile - a dependency cannot have `../../.env` compiled into your binary. What is embedded is printed, and written to `build/<target>/<name>.files.txt`.
+- Needs Bun on PATH.
+
+### `libuild archive`
+Packs what is in `build/<target>/` as `build/<name>-<version>-<target>.tar.gz` and writes `build/SHA256SUMS`:
+- Run it after signing, on the machine that signed: the checksums are of the files as they are then.
+- It never compiles, and it packs whatever binaries are there, including ones another tool made.
+
+### `libuild formula`
+Writes `build/<name>.rb`, a Homebrew formula for the archives in `build/`:
+- Description, homepage, license, version and repository come from `package.json`.
+- Downloads point at GitHub release assets of the `repository`, under the tag `v<version>`.
+- It covers the platforms it finds archives for and prints which; it never compiles. Checking that a release has every platform it should is the release workflow's job.
+- The formula's test runs `<name> --version` and expects the package version, so a bin should print it - import it (`import pkg from "../package.json" with {type: "json"}`), since a binary has no `package.json` beside it.
+- Signing, notarizing, uploading the archives and pushing to a tap are not libuild's.
 
 ## Requirements
 

@@ -4,6 +4,7 @@ import * as FS from "fs/promises";
 import * as Path from "path";
 import { build, publish, stage } from "./internal/libuild.ts";
 import { resolveTestTargets, runTests, type Platform } from "./internal/test-runner.ts";
+import { archive, compile, formula } from "./internal/release.ts";
 
 // =============================================================================
 // Publish argument validation
@@ -93,7 +94,7 @@ const program = new Command();
 program
   .name("libuild")
   .description("Zero-config library builds")
-  .version("0.2.35");
+  .version("0.2.36");
 
 program
   .command("build", { isDefault: true })
@@ -146,6 +147,34 @@ program
     // Same whitelist-validated manual parsing as publish (see dispatch below).
     await runPublish(process.argv.slice(2), "stage");
   });
+
+// One failure style for the release commands: a line saying what is wrong.
+const reported = (action: () => Promise<void>) => async (): Promise<void> => {
+  try {
+    await action();
+  } catch (error: any) {
+    console.error("Error:", error?.message ?? error);
+    process.exit(1);
+  }
+};
+
+program
+  .command("compile")
+  .description("Compile each bin whose shebang names Bun into a standalone binary (build/<target>/)")
+  .argument("[targets...]", "Targets such as darwin-arm64 or linux-x64 (default: this machine)")
+  .option("--all", "Compile for darwin and linux, arm64 and x64")
+  .action((targets: string[], options: { all?: boolean }) =>
+    reported(() => compile(process.cwd(), targets ?? [], options.all || false))());
+
+program
+  .command("archive")
+  .description("Pack the binaries in build/<target>/ into build/<name>-<version>-<target>.tar.gz with checksums")
+  .action(reported(() => archive(process.cwd())));
+
+program
+  .command("formula")
+  .description("Write a Homebrew formula for the archives in build/")
+  .action(reported(() => formula(process.cwd())));
 
 program
   .command("test")

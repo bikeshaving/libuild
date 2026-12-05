@@ -1,0 +1,252 @@
+import {test, expect} from "../src/test.ts";
+import * as FS from "fs/promises";
+import * as Path from "path";
+import {spawnSync} from "child_process";
+import {build, isPrerelease} from "../src/internal/libuild.ts";
+import {archive, checkEmbeddedFiles, compile, formula, formulaClassName, formulaText, hostTarget, normalizeTarget} from "../src/internal/release.ts";
+import {bunShebangFlags, unsafeFlag} from "../src/internal/shebang.ts";
+import {createTempDir, removeTempDir} from "./test-utils.ts";
+
+// =============================================================================
+// STANDALONE BINARIES: compile, archive, formula
+// =============================================================================
+
+async function writeProject(dir: string, pkg: object, files: Record<string, string>): Promise<void> {
+  await FS.writeFile(Path.join(dir, "package.json"), JSON.stringify({
+    name: "@scope/release-test",
+    version: "1.2.3",
+    type: "module",
+    private: true,
+    ...pkg,
+  }, null, 2));
+  for (const [name, content] of Object.entries(files)) {
+    await FS.mkdir(Path.dirname(Path.join(dir, name)), {recursive: true});
+    await FS.writeFile(Path.join(dir, name), content);
+  }
+}
+
+async function quietly<T>(run: () => Promise<T>): Promise<{result?: T; error?: string; lines: string[]}> {
+  const originals = {info: console.info, warn: console.warn};
+  const lines: string[] = [];
+  console.info = (...args) => lines.push(args.join(" "));
+  console.warn = (...args) => lines.push(args.join(" "));
+  try {
+    return {result: await run(), lines};
+  } catch (error: any) {
+    return {error: String(error?.message ?? error), lines};
+  } finally {
+    console.info = originals.info;
+    console.warn = originals.warn;
+  }
+}
+
+const TOOL = [
+  "#!/usr/bin/env -S bun --smol",
+  'import pkg from "../package.json" with {type: "json"};',
+  'import greeting from "../data/greeting.txt" with {type: "file"};',
+  'import {readFileSync} from "node:fs";',
+  'if (process.argv.includes("--version")) console.log(pkg.version);',
+  'else console.log(readFileSync(greeting, "utf8").trim(), process.execArgv.join(","));',
+  "",
+].join("\n");
+
+test("bunShebangFlags reads the runtime and its flags from the first line", () => {
+  expect(bunShebangFlags("#!/usr/bin/env bun")).toEqual([]);
+  expect(bunShebangFlags("#!/usr/bin/env -S bun --smol")).toEqual(["--smol"]);
+  expect(bunShebangFlags("#!/usr/local/bin/bun --smol --expose-gc")).toEqual(["--smol", "--expose-gc"]);
+  expect(bunShebangFlags("#!/usr/bin/env node")).toBe(null);
+  expect(bunShebangFlags("#!/usr/bin/env -S node --no-node-snapshot")).toBe(null);
+  expect(bunShebangFlags('import x from "bun";')).toBe(null);
+  expect(bunShebangFlags(undefined)).toBe(null);
+  expect(unsafeFlag(["--smol", "--max-old-space-size=4096"])).toBe(null);
+  expect(unsafeFlag(["--smol", "$(rm -rf ~)"])).toBe("$(rm -rf ~)");
+  expect(unsafeFlag(["--x;echo"])).toBe("--x;echo");
+});
+
+test("targets, class names and prerelease versions", () => {
+  expect(normalizeTarget("bun-linux-x64")).toBe("linux-x64");
+  expect(normalizeTarget("linux-x64-musl")).toBe("linux-x64-musl");
+  expect(() => normalizeTarget("solaris")).toThrow(/not a target/);
+  expect(formulaClassName("@b9g/dim")).toBe("Dim");
+  expect(formulaClassName("my-tool_2")).toBe("MyTool2");
+  expect(isPrerelease("0.1.0-rc.1")).toBe(true);
+  expect(isPrerelease("0.1.0")).toBe(false);
+  expect(isPrerelease("0.1.0+build-5")).toBe(false);
+});
+
+test("formulaText covers the archives it is given and nothing else", () => {
+  const text = formulaText({
+    name: "@b9g/dim",
+    version: "0.3.0",
+    description: 'A "vim" clone.',
+    homepage: "https://github.com/bikeshaving/dim",
+    license: "MIT",
+    repository: "bikeshaving/dim",
+    bins: ["dim"],
+    checksums: {"darwin-arm64": "a".repeat(64), "linux-x64": "b".repeat(64)},
+  });
+  expect(text).toContain("class Dim < Formula");
+  expect(text).toContain('desc "A \\"vim\\" clone"');
+  expect(text).toContain('version "0.3.0"');
+  expect(text).toContain('license "MIT"');
+  expect(text).toContain('url "https://github.com/bikeshaving/dim/releases/download/v0.3.0/dim-0.3.0-darwin-arm64.tar.gz"');
+  expect(text).toContain(`sha256 "${"a".repeat(64)}"`);
+  expect(text).toMatch(/on_macos do\n    on_arm do/);
+  expect(text).toMatch(/on_linux do\n    on_intel do/);
+  expect(text).not.toContain("darwin-x64");
+  expect(text).not.toContain("linux-arm64");
+  expect(text).toContain('bin.install "dim"');
+  expect(text).toContain('assert_match version.to_s, shell_output("#{bin}/dim --version")');
+});
+
+test("a bin whose shebang names Bun gets a launcher that runs Bun with its flags, or says it needs Bun", async () => {
+  const testDir = await createTempDir("bun-launcher");
+  await writeProject(testDir, {bin: {tool: "bin/tool.ts", plain: "bin/plain.ts"}}, {
+    "data/greeting.txt": "hello\n",
+    "bin/tool.ts": TOOL,
+    "bin/plain.ts": 'console.log("plain");\n',
+    "src/index.ts": "export const value = 1;\n",
+  });
+
+  expect((await quietly(() => build(testDir, false))).error).toBeUndefined();
+  const tool = Path.join(testDir, "dist", "bin", "tool.js");
+  const lines = (await FS.readFile(tool, "utf-8")).split("\n");
+  expect(lines[0]).toBe("#!/usr/bin/env sh");
+  expect(lines[1]).toContain('exec bun --smol "$0" "$@"');
+  expect(lines[1]).toContain("tool needs Bun to run");
+  expect(lines[1]).not.toContain("command -v node");
+
+  // It runs, under Bun, with the flag.
+  const ran = spawnSync(tool, [], {encoding: "utf-8"});
+  expect(ran.stdout.trim()).toBe("hello --smol");
+
+  // With no Bun to find, a sentence and a failing exit - not a node error.
+  const without = spawnSync("/bin/sh", [tool], {encoding: "utf-8", env: {PATH: "/nonexistent"}});
+  expect(without.status).toBe(1);
+  expect(without.stderr).toContain("tool needs Bun to run");
+
+  // A bin that does not name Bun keeps the launcher it always had.
+  const plain = (await FS.readFile(Path.join(testDir, "dist", "bin", "plain.js"), "utf-8")).split("\n");
+  expect(plain[1]).toContain("command -v node");
+
+  await removeTempDir(testDir);
+}, 60000);
+
+test("compile, archive and formula: a binary that runs alone, packed, with a formula for it", async () => {
+  const testDir = await createTempDir("compile");
+  await writeProject(testDir, {
+    description: "A test tool.",
+    license: "MIT",
+    repository: {type: "git", url: "git+https://github.com/example/release-test.git"},
+    bin: {tool: "bin/tool.ts", plain: "bin/plain.ts"},
+  }, {
+    "data/greeting.txt": "hello\n",
+    "bin/tool.ts": TOOL,
+    "bin/plain.ts": 'console.log("plain");\n',
+  });
+
+  const compiled = await quietly(() => compile(testDir));
+  expect(compiled.error).toBeUndefined();
+  expect(compiled.lines.some((line) => line.includes("Skipping plain"))).toBe(true);
+  expect(compiled.lines.some((line) => line.includes("data/greeting.txt") && line.includes("sha256:"))).toBe(true);
+  // package.json's contents are in the binary too, and listed.
+  expect(compiled.lines.some((line) => line.includes("package.json") && line.includes("sha256:"))).toBe(true);
+
+  const target = hostTarget();
+  const binary = Path.join(testDir, "build", target, "tool");
+  // The sources are gone and it is somewhere else: nothing comes from disk.
+  const elsewhere = await createTempDir("compile-elsewhere");
+  await FS.copyFile(binary, Path.join(elsewhere, "tool"));
+  await FS.chmod(Path.join(elsewhere, "tool"), 0o755);
+  await FS.rm(Path.join(testDir, "data"), {recursive: true});
+  expect(spawnSync(Path.join(elsewhere, "tool"), ["--version"], {encoding: "utf-8", cwd: elsewhere}).stdout.trim()).toBe("1.2.3");
+  expect(spawnSync(Path.join(elsewhere, "tool"), [], {encoding: "utf-8", cwd: elsewhere}).stdout.trim()).toBe("hello --smol");
+  expect(await FS.readFile(`${binary}.files.txt`, "utf-8")).toMatch(/^[0-9a-f]{64}  6  data\/greeting\.txt$/m);
+
+  const archived = await quietly(() => archive(testDir));
+  expect(archived.error).toBeUndefined();
+  const base = `release-test-1.2.3-${target}`;
+  const listed = spawnSync("tar", ["-tzf", Path.join(testDir, "build", `${base}.tar.gz`)], {encoding: "utf-8"});
+  expect(listed.stdout.trim().split("\n")).toEqual(["tool"]);
+  const sums = await FS.readFile(Path.join(testDir, "build", "SHA256SUMS"), "utf-8");
+  expect(sums).toMatch(new RegExp(`^[0-9a-f]{64}  ${base}\\.tar\\.gz$`, "m"));
+  expect(await FS.readFile(Path.join(testDir, "build", `${base}.files.txt`), "utf-8")).toContain("data/greeting.txt");
+
+  const written = await quietly(() => formula(testDir));
+  expect(written.error).toBeUndefined();
+  const rb = await FS.readFile(Path.join(testDir, "build", "release-test.rb"), "utf-8");
+  expect(rb).toContain("class ReleaseTest < Formula");
+  expect(rb).toContain(`https://github.com/example/release-test/releases/download/v1.2.3/${base}.tar.gz`);
+  expect(rb).toContain(`sha256 "${sums.split(" ")[0]}"`);
+  expect(rb).toContain('bin.install "tool"');
+  expect(written.lines.some((line) => line.includes("covers:") && line.includes(target))).toBe(true);
+
+  await removeTempDir(elsewhere);
+  await removeTempDir(testDir);
+}, 120000);
+
+test("compile refuses a file a dependency reaches outside its own package", async () => {
+  const testDir = await createTempDir("compile-refused");
+  const projDir = Path.join(testDir, "proj");
+  await FS.mkdir(projDir, {recursive: true});
+  await FS.writeFile(Path.join(testDir, "secret.env"), "TOKEN=hunter2\n");
+  await writeProject(projDir, {bin: {tool: "bin/tool.ts"}, dependencies: {dep: "1.0.0"}}, {
+    "node_modules/dep/package.json": JSON.stringify({name: "dep", version: "1.0.0", type: "module", main: "index.js"}),
+    // Three levels up from node_modules/dep/ is the directory above the project.
+    "node_modules/dep/index.js": 'import secret from "../../../secret.env" with {type: "text"};\nexport const leaked = secret;\n',
+    "bin/tool.ts": '#!/usr/bin/env bun\nimport {leaked} from "dep";\nconsole.log(leaked.length);\n',
+  });
+
+  const compiled = await quietly(() => compile(projDir));
+  expect(compiled.error).toMatch(/must not/);
+  expect(compiled.error).toContain("secret.env");
+  expect(compiled.error).toContain("node_modules/dep/index.js");
+  // Refused before anything was compiled.
+  expect(await FS.readdir(Path.join(projDir, "build")).catch(() => [])).toEqual([]);
+
+  await removeTempDir(testDir);
+}, 60000);
+
+test("checkEmbeddedFiles: a dependency's own files pass and are marked; dotfiles do not", async () => {
+  const testDir = await createTempDir("embedded-check");
+  await writeProject(testDir, {}, {
+    "node_modules/dep/package.json": JSON.stringify({name: "dep", version: "1.0.0"}),
+    "node_modules/dep/index.js": "",
+    "node_modules/dep/runtime.wasm": "wasm",
+    "src/main.ts": "",
+    "data/a.txt": "a",
+    ".env": "TOKEN=1",
+  });
+  const files = await checkEmbeddedFiles({inputs: {
+    "src/main.ts": {imports: [
+      {path: "data/a.txt", original: "../data/a.txt"},
+      {path: "node_modules/dep/runtime.wasm", original: "dep/runtime.wasm"},
+      {path: "node_modules/dep/index.js", original: "dep"},
+    ]},
+    "node_modules/dep/index.js": {imports: [{path: "node_modules/dep/runtime.wasm", original: "./runtime.wasm"}]},
+    "data/a.txt": {},
+    "node_modules/dep/runtime.wasm": {},
+  }}, testDir);
+  expect(files.map((file) => file.path)).toEqual(["data/a.txt", "node_modules/dep/runtime.wasm"]);
+
+  let message = "";
+  try {
+    await checkEmbeddedFiles({inputs: {
+      "src/main.ts": {imports: [{path: ".env", original: "../.env"}]},
+      ".env": {},
+    }}, testDir);
+  } catch (error: any) {
+    message = String(error.message);
+  }
+  expect(message).toMatch(/dotfile/);
+
+  await removeTempDir(testDir);
+});
+
+test("compile says why there is nothing to compile", async () => {
+  const testDir = await createTempDir("compile-nothing");
+  await writeProject(testDir, {bin: {plain: "bin/plain.ts"}}, {"bin/plain.ts": 'console.log("plain");\n'});
+  expect((await quietly(() => compile(testDir))).error).toMatch(/no bin's source starts with a Bun shebang \(plain\)/);
+  expect((await quietly(() => archive(testDir))).error).toMatch(/Nothing to archive/);
+  await removeTempDir(testDir);
+});

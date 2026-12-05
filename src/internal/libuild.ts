@@ -12,6 +12,7 @@ import {externalEntrypointsPlugin} from "../plugins/external.js";
 import {litestStripPlugin} from "../plugins/litest.js";
 import {dtsPlugin, typeScriptAvailable} from "../plugins/dts.js";
 import {assetImportsPlugin, type AssetRecord} from "../plugins/assets.ts";
+import {bunShebangFlags, unsafeFlag} from "./shebang.ts";
 
 // Generate runtime detection banner for bin entries
 function generateRuntimeBanner(pkg: PackageJSON): string {
@@ -24,6 +25,14 @@ function generateRuntimeBanner(pkg: PackageJSON): string {
     // Only use bun when explicitly bun run is used
     return '\':\' //; exec "$([ "${npm_config_user_agent#bun/}" != "$npm_config_user_agent" ] && command -v bun || command -v node)" "$0" "$@"';
   }
+}
+
+// A bin whose source shebang names Bun runs under Bun or not at all: its
+// flags (--smol) mean nothing to node, and code written for Bun fails there
+// with an import error nobody can act on. Without Bun it says what it needs.
+function generateBunBanner(name: string, flags: string[]): string {
+  const run = ["exec", "bun", ...flags, '"$0"', '"$@"'].join(" ");
+  return `':' //; command -v bun >/dev/null 2>&1 || { echo "${name} needs Bun to run: https://bun.sh" >&2; exit 1; }; ${run}`;
 }
 
 // Handle shebang replacement and banner injection for JavaScript executables
@@ -45,7 +54,17 @@ async function processJavaScriptExecutable(filePath: string, runtimeBanner: stri
         console.warn(`⚠️  WARNING: ${filePath} has non-JavaScript shebang but is a JS file. Adding dual runtime support.`);
       }
       
-      // Replace any shebang with shell for dual runtime
+      const bunFlags = bunShebangFlags(existingShebang);
+      if (bunFlags !== null) {
+        const unsafe = unsafeFlag(bunFlags);
+        if (unsafe !== null) {
+          throw new Error(`the shebang's "${unsafe}" is not a flag libuild will copy into the launcher`);
+        }
+        const name = Path.basename(filePath, Path.extname(filePath)).replace(/[^A-Za-z0-9._-]/g, "");
+        runtimeBanner = generateBunBanner(name, bunFlags);
+      }
+
+      // Replace any shebang with shell, which picks the runtime
       lines[0] = '#!/usr/bin/env sh';
       lines.splice(1, 0, runtimeBanner);
       modified = true;
@@ -1998,6 +2017,16 @@ async function releaseToNpm(
     publishArgs.push("--access", "public");
   }
 
+  // A version with a suffix (1.0.0-rc.1) is a prerelease. npm would make it
+  // "latest" like any other, and everyone installing the package would get
+  // it; "next" is where npm's own convention puts it. A --tag given by hand
+  // wins.
+  const tagged = extraArgs.some((arg) => arg === "--tag" || arg.startsWith("--tag="));
+  if (isPrerelease(distPkg.version) && !tagged) {
+    console.info(`  ${distPkg.version} is a prerelease: publishing under the "next" tag, not "latest"`);
+    publishArgs.push("--tag", "next");
+  }
+
   // Add any extra arguments passed from CLI
   publishArgs.push(...extraArgs);
 
@@ -2021,6 +2050,11 @@ async function releaseToNpm(
   } else {
     console.info(`\nPublished ${finalPkg.name}@${finalPkg.version}!`);
   }
+}
+
+/** 1.0.0-rc.1 is a prerelease; 1.0.0 and 1.0.0+build.5 are not. */
+export function isPrerelease(version: string): boolean {
+  return version.split("+")[0].includes("-");
 }
 
 /** owner/repo parsed from a manifest's repository field, or null. Exported
