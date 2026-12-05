@@ -2,6 +2,11 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.2.35] - 2026-12-05
+
+### Fixed
+- **A test that dynamically imports modules which import each other no longer hangs.** `libuild test` bundled each test file into one file, and in one file esbuild makes every module behind an `import()` a function that its importers await. When those modules import each other in a circle and something they share has a top-level await, each waits on the other and the `import()` never settles: the file ran until the timeout, on node and bun alike, while `bun test` passed it in seconds. Found on dim, where a test does `await import("../src/editor.ts")`. On node, bun and deno a dynamic import is now built as a file of its own and the runtime links the modules; a test file with no `import()` is bundled exactly as before. Browser bundles are still a single script, and would still hang on this shape.
+
 ## [0.2.34] - 2026-12-05
 
 ### Fixed
