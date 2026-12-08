@@ -128,7 +128,9 @@ describe("esbuild service restart (integration, real service)", () => {
   // build stays dead but the wrapper's stop()+retry spawns a fresh service.
   // If a future esbuild changes its service lifecycle or error strings, this
   // is the test that notices.
-  test("SIGKILLed service: plain build fails, wrapped build recovers", async () => {
+  // Finds its own esbuild service with `ps` and kills it with SIGKILL,
+  // neither of which Windows has.
+  test.skipIf(process.platform === "win32")("SIGKILLed service: plain build fails, wrapped build recovers", async () => {
     const tempDir = await createTempDir("esbuild-restart");
     try {
       const entry = Path.join(tempDir, "in.js");

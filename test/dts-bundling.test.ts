@@ -1,12 +1,13 @@
 import {test, expect, beforeEach, afterEach} from "../src/test.ts";
 import * as FS from "fs/promises";
+import * as OS from "os";
 import * as Path from "path";
 import {build} from "../src/internal/libuild.ts";
 
 let testDir: string;
 
 beforeEach(async () => {
-  testDir = await FS.mkdtemp("/tmp/libuild-test-dts-");
+  testDir = await FS.mkdtemp(Path.join(OS.tmpdir(), "libuild-test-dts-"));
 });
 
 afterEach(async () => {

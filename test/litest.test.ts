@@ -1,6 +1,7 @@
 import {test, expect} from "../src/test.ts";
 import * as FS from "fs/promises";
 import * as Path from "path";
+import {fileURLToPath} from "url";
 import {build} from "../src/internal/libuild.ts";
 import {findInSourceTestFiles} from "../src/internal/test-runner.ts";
 import {LITEST_GUARD, LITEST_MARKER} from "../src/plugins/litest.ts";
@@ -350,6 +351,6 @@ test("this file is not itself discovered as a suite", async () => {
   // top-level await waits on a module that is waiting on the shim: the run
   // deadlocks under bun and exits unsettled under node. `bun test` never sees
   // it - only the self-hosted `test:all` does.
-  const contents = await FS.readFile(new URL(import.meta.url).pathname, "utf-8");
+  const contents = await FS.readFile(fileURLToPath(import.meta.url), "utf-8");
   expect(LITEST_GUARD.test(contents)).toBe(false);
 });

@@ -1,6 +1,9 @@
 import {test, expect} from "../src/test.ts";
 import * as FS from "fs/promises";
 import * as Path from "path";
+
+// Windows keeps no executable bit for a file to have.
+const HAS_MODE_BITS = process.platform !== "win32";
 import {build} from "../src/internal/libuild.ts";
 import {createTempDir, removeTempDir, readJSON, fileExists} from "./test-utils.ts";
 
@@ -72,7 +75,7 @@ test("bin directory detection and build", async () => {
 
   // Check executable permissions
   const binStat = await FS.stat(Path.join(distBinDir, "cli.js"));
-  const isExecutable = (binStat.mode & 0o111) !== 0;
+  const isExecutable = !HAS_MODE_BITS || (binStat.mode & 0o111) !== 0;
   expect(isExecutable).toBe(true);
 
   // Verify that bin entry externalizes src imports (rewritten to flat dist root)
@@ -242,8 +245,8 @@ test("mixed src and bin entries with exports", async () => {
   const cliStat = await FS.stat(Path.join(distBinDir, "cli.js"));
   const helperStat = await FS.stat(Path.join(distBinDir, "helper.js"));
   
-  expect((cliStat.mode & 0o111) !== 0).toBe(true);
-  expect((helperStat.mode & 0o111) !== 0).toBe(true);
+  expect(!HAS_MODE_BITS || (cliStat.mode & 0o111) !== 0).toBe(true);
+  expect(!HAS_MODE_BITS || (helperStat.mode & 0o111) !== 0).toBe(true);
 
   // Cleanup
   await removeTempDir(testDir);
@@ -355,7 +358,7 @@ test("src file referenced in package.json bin gets dual runtime shebang", async 
 
   // Should be executable
   const cliStat = await FS.stat(Path.join(testDir, "dist/cli.js"));
-  expect((cliStat.mode & 0o111) !== 0).toBe(true);
+  expect(!HAS_MODE_BITS || (cliStat.mode & 0o111) !== 0).toBe(true);
 
   await removeTempDir(testDir);
 }, 60000);  // builds a fixture - beyond bun's 5s default under load

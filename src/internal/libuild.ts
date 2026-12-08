@@ -1770,7 +1770,7 @@ export async function build(cwd: string, save: boolean = false): Promise<{distPk
     }
 
     if (rootPkg.typings && typeof rootPkg.typings === "string") {
-      rootPkg.typings = rootPkg.typings.startsWith("./dist/") ? rootPkg.typings : "./" + Path.join("dist", rootPkg.typings);
+      rootPkg.typings = rootPkg.typings.startsWith("./dist/") ? rootPkg.typings : "./" + Path.posix.join("dist", rootPkg.typings);
     }
 
     // Clean up and regenerate exports based on actual built files.
@@ -1862,7 +1862,7 @@ export async function build(cwd: string, save: boolean = false): Promise<{distPk
     // the nested path no longer exists in the flat layout.
     if (rootPkg.bin) {
       if (typeof rootPkg.bin === "string") {
-        const distPath = "./" + Path.join("dist", transformBinPaths(rootPkg.bin));
+        const distPath = "./" + Path.posix.join("dist", transformBinPaths(rootPkg.bin));
         const fullPath = Path.join(cwd, distPath);
         // Only keep if the file actually exists
         if (await fileExists(fullPath)) {
@@ -1874,7 +1874,7 @@ export async function build(cwd: string, save: boolean = false): Promise<{distPk
         const cleanedBin: any = {};
         for (const [name, binPath] of Object.entries(rootPkg.bin)) {
           if (typeof binPath === "string") {
-            const distPath = "./" + Path.join("dist", transformBinPaths(binPath));
+            const distPath = "./" + Path.posix.join("dist", transformBinPaths(binPath));
             const fullPath = Path.join(cwd, distPath);
             // Only include if the file actually exists
             if (await fileExists(fullPath)) {
@@ -2033,6 +2033,7 @@ async function releaseToNpm(
   const proc = spawn("npm", publishArgs, {
     cwd: distDir,
     stdio: "inherit",
+    shell: NPM_NEEDS_SHELL,
   });
 
   const exitCode = await new Promise((resolve) => {
@@ -2105,10 +2106,17 @@ export function npmSupportsStaging(version: string): boolean {
   return major > 11 || (major === 11 && minor >= 15);
 }
 
+/**
+ * On Windows npm is npm.cmd, a batch file, which only a shell can start;
+ * without one the spawn fails with ENOENT and nothing could be published
+ * from Windows at all.
+ */
+const NPM_NEEDS_SHELL = process.platform === "win32";
+
 /** Run `npm <args>` capturing output; resolves {code, output}. */
 function npmCapture(args: string[], cwd: string): Promise<{ code: number; output: string }> {
   return new Promise((resolve) => {
-    const proc = spawn("npm", args, { cwd, stdio: ["ignore", "pipe", "pipe"] });
+    const proc = spawn("npm", args, { cwd, stdio: ["ignore", "pipe", "pipe"], shell: NPM_NEEDS_SHELL });
     let output = "";
     proc.stdout?.on("data", (d) => { output += d.toString(); });
     proc.stderr?.on("data", (d) => { output += d.toString(); });

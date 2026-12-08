@@ -2,6 +2,7 @@ import {test, expect} from "../src/test.ts";
 import * as FS from "fs/promises";
 import * as FSSync from "fs";
 import * as Path from "path";
+import {fileURLToPath} from "url";
 import {createRequire} from "module";
 import {spawnSync} from "child_process";
 import {bundleTests, collectTests, packageTypeRefusal, parseBunOutput, parseDenoReport, parseRegistered, parseRegisteredTodo, parseTapOutput, resolveTestTargets, shardFailure, stripRegistered, runTests} from "../src/internal/test-runner.ts";
@@ -827,7 +828,7 @@ test("shards run with bun's transpiler cache off, whatever the shell set", async
   // The runner is started as a separate process with the variable already
   // set to something else, the way a shell profile would, so this covers the
   // environment the runner builds at load time rather than a later tweak.
-  const cli = new URL("../src/cli.ts", import.meta.url).pathname;
+  const cli = fileURLToPath(new URL("../src/cli.ts", import.meta.url));
   for (const platform of ["bun", "node"]) {
     const run = spawnSync("bun", [cli, "test", "-p", platform, "--timeout", "30000"], {
       cwd: projDir,
@@ -866,7 +867,8 @@ test("--coverage reports source lines through the bundle's map, without the test
 
   const lcov = await FS.readFile(Path.join(projDir, "coverage", "lcov.info"), "utf-8");
   const files = lcov.split("\n").filter((l) => l.startsWith("SF:")).map((l) => l.slice(3));
-  expect(files).toEqual(["src/math.ts"]);
+  // lcov names the file with the platform's separator.
+  expect(files.map((f) => f.replace(/\\/g, "/"))).toEqual(["src/math.ts"]);
   expect(lcov).toContain("DA:3,0");
   expect(lcov).toContain("DA:5,1");
   expect(lcov).toContain("BRF:2");
@@ -943,7 +945,7 @@ test("import.meta.url/dirname/filename point at the source file, not the bundle"
     'import assert from "node:assert/strict";\n' +
     'import {readFileSync} from "node:fs";\n' +
     'test("dirname is the source dir", () => {\n' +
-    '  assert.ok(import.meta.dirname.endsWith("/tests"), import.meta.dirname);\n' +
+    '  assert.ok(/[\\\\/]tests$/.test(import.meta.dirname), import.meta.dirname);\n' +
     '  assert.ok(import.meta.filename.endsWith("paths.test.js"), import.meta.filename);\n' +
     '});\n' +
     'test("fixture loads relative to the test file", () => {\n' +
@@ -1366,7 +1368,7 @@ test("snapshot: first run writes the .snap next to the source and passes (#14)",
 
   const {path} = snapshotPathFor(file);
   // Written to <dir>/__snapshots__/render.test.ts.snap
-  expect(path).toBe(Path.join(dir, "__snapshots__", "render.test.ts.snap"));
+  expect(Path.normalize(path)).toBe(Path.join(dir, "__snapshots__", "render.test.ts.snap"));
   const content = await FS.readFile(path, "utf-8");
   // Jest-style key: "<describe > test> <n>"
   expect(content).toContain("exports[`box > renders 1`]");
@@ -1706,7 +1708,7 @@ if (playwrightDir) test("a browser test file can hold <!-- and <script in one st
     JSON.stringify({name: "html-string", version: "0.0.1", type: "module"}));
   await FS.symlink(playwrightDir, Path.join(projDir, "node_modules", "playwright"));
 
-  const api = new URL("../src/test.ts", import.meta.url).pathname;
+  const api = fileURLToPath(new URL("../src/test.ts", import.meta.url));
   await FS.writeFile(Path.join(projDir, "test", "a.test.ts"),
     `import {test, expect} from ${JSON.stringify(api)};\n` +
     'const note = "<!--<script>alert(1)</script>";\n' +

@@ -1,7 +1,7 @@
 import * as FS from "fs/promises";
 import * as fsSync from "fs";
 import * as Path from "path";
-import { pathToFileURL } from "url";
+import { fileURLToPath, pathToFileURL } from "url";
 import * as ESBuild from "esbuild";
 import type TS from "typescript";
 import {shiftSourceMap, addedLines} from "../internal/sourcemap.ts";
@@ -20,7 +20,9 @@ function litestDeclarationPath(): string | null {
   for (const relative of ["../litest.d.ts", "./litest.d.ts", "../../litest.d.ts"]) {
     const candidate = new URL(relative, import.meta.url);
     if (candidate.protocol === "file:") {
-      const path = decodeURIComponent(candidate.pathname);
+      // Not candidate.pathname: on Windows that is "/D:/...", which names
+      // nothing, and every import.meta.litest then drew a type error.
+      const path = fileURLToPath(candidate);
       try {
         if (fsSync.statSync(path).isFile()) return path;
       } catch {}

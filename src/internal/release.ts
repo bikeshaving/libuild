@@ -362,7 +362,9 @@ export async function archive(cwd: string): Promise<void> {
     if (binaries.length === 0) continue;
 
     const base = `${unscopedName(pkg.name)}-${pkg.version}-${target}`;
-    const tarred = await run("tar", ["-czf", Path.join(buildDir, `${base}.tar.gz`), "-C", dir, ...binaries], cwd, true);
+    // Named relative to build/: GNU tar, the one Git puts on a Windows PATH,
+    // reads "C:\..." as a file on a host called C.
+    const tarred = await run("tar", ["-czf", `${base}.tar.gz`, "-C", target, ...binaries], buildDir, true);
     if (tarred.code !== 0) {
       throw new Error(`tar failed for ${target}:\n${tarred.output.trim()}`);
     }

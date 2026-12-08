@@ -120,14 +120,17 @@ test("a bin whose shebang names Bun gets a launcher that runs Bun with its flags
   expect(lines[1]).toContain("tool needs Bun to run");
   expect(lines[1]).not.toContain("command -v node");
 
-  // It runs, under Bun, with the flag.
-  const ran = spawnSync(tool, [], {encoding: "utf-8"});
-  expect(ran.stdout.trim()).toBe("hello --smol");
+  // The launcher is a shell script, which Windows cannot run by name.
+  if (process.platform !== "win32") {
+    // It runs, under Bun, with the flag.
+    const ran = spawnSync(tool, [], {encoding: "utf-8"});
+    expect(ran.stdout.trim()).toBe("hello --smol");
 
-  // With no Bun to find, a sentence and a failing exit - not a node error.
-  const without = spawnSync("/bin/sh", [tool], {encoding: "utf-8", env: {PATH: "/nonexistent"}});
-  expect(without.status).toBe(1);
-  expect(without.stderr).toContain("tool needs Bun to run");
+    // With no Bun to find, a sentence and a failing exit - not a node error.
+    const without = spawnSync("/bin/sh", [tool], {encoding: "utf-8", env: {PATH: "/nonexistent"}});
+    expect(without.status).toBe(1);
+    expect(without.stderr).toContain("tool needs Bun to run");
+  }
 
   // A bin that does not name Bun keeps the launcher it always had.
   const plain = (await FS.readFile(Path.join(testDir, "dist", "bin", "plain.js"), "utf-8")).split("\n");
@@ -157,26 +160,35 @@ test("compile, archive and formula: a binary that runs alone, packed, with a for
   expect(compiled.lines.some((line) => line.includes("package.json") && line.includes("sha256:"))).toBe(true);
 
   const target = hostTarget();
+  const windows = process.platform === "win32";
+  const exe = windows ? "tool.exe" : "tool";
   const binary = Path.join(testDir, "build", target, "tool");
   // The sources are gone and it is somewhere else: nothing comes from disk.
   const elsewhere = await createTempDir("compile-elsewhere");
-  await FS.copyFile(binary, Path.join(elsewhere, "tool"));
-  await FS.chmod(Path.join(elsewhere, "tool"), 0o755);
+  await FS.copyFile(Path.join(testDir, "build", target, exe), Path.join(elsewhere, exe));
+  await FS.chmod(Path.join(elsewhere, exe), 0o755);
   await FS.rm(Path.join(testDir, "data"), {recursive: true});
-  expect(spawnSync(Path.join(elsewhere, "tool"), ["--version"], {encoding: "utf-8", cwd: elsewhere}).stdout.trim()).toBe("1.2.3");
-  expect(spawnSync(Path.join(elsewhere, "tool"), [], {encoding: "utf-8", cwd: elsewhere}).stdout.trim()).toBe("hello --smol");
+  expect(spawnSync(Path.join(elsewhere, exe), ["--version"], {encoding: "utf-8", cwd: elsewhere}).stdout.trim()).toBe("1.2.3");
+  expect(spawnSync(Path.join(elsewhere, exe), [], {encoding: "utf-8", cwd: elsewhere}).stdout.trim()).toBe("hello --smol");
   expect(await FS.readFile(`${binary}.files.txt`, "utf-8")).toMatch(/^[0-9a-f]{64}  6  data\/greeting\.txt$/m);
 
   const archived = await quietly(() => archive(testDir));
   expect(archived.error).toBeUndefined();
   const base = `release-test-1.2.3-${target}`;
-  const listed = spawnSync("tar", ["-tzf", Path.join(testDir, "build", `${base}.tar.gz`)], {encoding: "utf-8"});
-  expect(listed.stdout.trim().split("\n")).toEqual(["tool"]);
+  const listed = spawnSync("tar", ["-tzf", `${base}.tar.gz`], {encoding: "utf-8", cwd: Path.join(testDir, "build")});
+  expect(listed.stdout.trim().split(/\r?\n/)).toEqual([exe]);
   const sums = await FS.readFile(Path.join(testDir, "build", "SHA256SUMS"), "utf-8");
   expect(sums).toMatch(new RegExp(`^[0-9a-f]{64}  ${base}\\.tar\\.gz$`, "m"));
   expect(await FS.readFile(Path.join(testDir, "build", `${base}.files.txt`), "utf-8")).toContain("data/greeting.txt");
 
   const written = await quietly(() => formula(testDir));
+  if (windows) {
+    // Homebrew does not run on Windows, and the formula says so.
+    expect(written.error).toMatch(/Homebrew runs on/);
+    await removeTempDir(elsewhere);
+    await removeTempDir(testDir);
+    return;
+  }
   expect(written.error).toBeUndefined();
   const rb = await FS.readFile(Path.join(testDir, "build", "release-test.rb"), "utf-8");
   expect(rb).toContain("class ReleaseTest < Formula");

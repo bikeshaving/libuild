@@ -1,6 +1,7 @@
 import {test, expect} from "../src/test.ts";
 import * as FS from "fs/promises";
 import * as Path from "path";
+import {pathToFileURL} from "url";
 import {build} from "../src/internal/libuild.ts";
 import {createTempDir, removeTempDir, readJSON, fileExists} from "./test-utils.ts";
 
@@ -205,7 +206,7 @@ test("runtime execution with code splitting works", async () => {
 
   // Test runtime execution
   const indexPath = Path.join(distDir, "index.js");
-  const mod = await import(indexPath);
+  const mod = await import(pathToFileURL(indexPath).href);
   const result = await mod.add(2, 3);
   expect(result).toBe(5);
 

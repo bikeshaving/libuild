@@ -1,6 +1,7 @@
 import {test, expect} from "../src/test.ts";
 import * as FS from "fs/promises";
 import * as Path from "path";
+import {pathToFileURL} from "url";
 import {spawn} from "child_process";
 import {build} from "../src/internal/libuild.ts";
 import {createTempDir, removeTempDir, copyFixture, readJSON, fileExists} from "./test-utils.ts";
@@ -52,7 +53,7 @@ test("flat layout: root modules resolve at runtime (CDN-literal simulation)", as
 
   // A literal file lookup at the root - what jsDelivr/unpkg do for
   // <pkg>/utils.js - resolves and works
-  const esm = await import(Path.join(distDir, "utils.js"));
+  const esm = await import(pathToFileURL(Path.join(distDir, "utils.js")).href);
   expect(esm.add(2, 3)).toBe(5);
 
   await removeTempDir(testDir);
@@ -138,7 +139,7 @@ test("flat layout: npm pack ships root modules, no src/ paths", async () => {
   delete distPkg.private;
   await FS.writeFile(Path.join(distDir, "package.json"), JSON.stringify(distPkg, null, 2));
 
-  const proc = spawn("npm", ["pack", "--dry-run", "--json"], {cwd: distDir, stdio: ["ignore", "pipe", "pipe"]});
+  const proc = spawn("npm", ["pack", "--dry-run", "--json"], {cwd: distDir, stdio: ["ignore", "pipe", "pipe"], shell: process.platform === "win32"});
   let out = "";
   let errOut = "";
   proc.stdout?.on("data", (d) => out += d.toString());
@@ -198,7 +199,7 @@ test(".tsx entry points are discovered and built (#6)", async () => {
   expect(js).not.toContain("<div"); // JSX compiled away
 
   // runtime works
-  const mod = await import(Path.join(distDir, "widget.js"));
+  const mod = await import(pathToFileURL(Path.join(distDir, "widget.js")).href);
   const node = mod.widget("x");
   expect(node.tag).toBe("div");
   expect(node.props.title).toBe("x");
@@ -280,7 +281,7 @@ test("relocated subdirectory declarations ship in the tarball (#11)", async () =
   const distPkg = await readJSON(Path.join(distDir, "package.json"));
   expect(distPkg.files).toContain("internal/");
 
-  const proc = spawn("npm", ["pack", "--dry-run", "--json"], {cwd: distDir, stdio: ["ignore", "pipe", "pipe"]});
+  const proc = spawn("npm", ["pack", "--dry-run", "--json"], {cwd: distDir, stdio: ["ignore", "pipe", "pipe"], shell: process.platform === "win32"});
   let out = "";
   let errOut = "";
   proc.stdout?.on("data", (d) => out += d.toString());

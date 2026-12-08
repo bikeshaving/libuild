@@ -2,6 +2,7 @@ import {test, expect} from "../src/test.ts";
 import {spawnSync} from "child_process";
 import * as FS from "fs/promises";
 import * as Path from "path";
+import {pathToFileURL} from "url";
 import {build} from "../src/internal/libuild.ts";
 import {createTempDir, removeTempDir, copyFixture, readJSON, fileExists} from "./test-utils.ts";
 
@@ -1153,7 +1154,7 @@ test("relative JSON imports bundle into dist - never a specifier above the packa
   expect(js).not.toMatch(/from\s*"[^"]*\.json"|import\("[^"]*\.json"\)/);
 
   // The decisive check: the built entry actually LOADS and runs
-  const {greet} = await import(Path.join(testDir, "dist", "index.js"));
+  const {greet} = await import(pathToFileURL(Path.join(testDir, "dist", "index.js")).href);
   expect(greet()).toBe("world");
 
   await removeTempDir(testDir);
@@ -1268,14 +1269,15 @@ test("built files keep their lines, and their source maps point at the source li
 
   await FS.copyFile(Path.join(distDir, "umd.js"), Path.join(distDir, "umd-run.cjs"));
   const runs: Array<[string, string[], string]> = [
-    ["esm", ["--input-type=module", "-e", `import {boom} from ${JSON.stringify(Path.join(distDir, "index.js"))}; boom();`], "dist/src/index.ts:7"],
+    ["esm", ["--input-type=module", "-e", `import {boom} from ${JSON.stringify(pathToFileURL(Path.join(distDir, "index.js")).href)}; boom();`], "dist/src/index.ts:7"],
     ["cjs", ["-e", `require(${JSON.stringify(Path.join(distDir, "index.cjs"))}).boom();`], "dist/src/index.ts:7"],
     ["umd", ["-e", `require(${JSON.stringify(Path.join(distDir, "umd-run.cjs"))}).boom();`], "dist/src/umd.ts:7"],
     ["bin", [Path.join(distDir, "bin", "cli.js")], "dist/bin/cli.ts:5"],
   ];
   for (const [name, args, where] of runs) {
     const run = spawnSync("node", ["--enable-source-maps", ...args], {cwd: testDir, encoding: "utf-8"});
-    expect(`${name}: ${run.stderr}`).toContain(where);
+    // Windows prints the trace with its own separators.
+    expect(`${name}: ${run.stderr.replace(/\\/g, "/")}`).toContain(where);
   }
 
   await removeTempDir(testDir);

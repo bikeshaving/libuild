@@ -16,7 +16,7 @@ import { build as esbuildBuild } from "./esbuild.ts";
 import { packageTypeRefusalMessage } from "./libuild.ts";
 import { LITEST_GUARD, LITEST_MARKER } from "../plugins/litest.ts";
 import { createRequire } from "module";
-import { fileURLToPath } from "url";
+import { fileURLToPath, pathToFileURL } from "url";
 import { assetImportsPlugin } from "../plugins/assets.ts";
 
 // ---------------------------------------------------------------------------
@@ -609,7 +609,7 @@ function makeSourcePlugin(litestSpecifier: string, nodeImportMeta: boolean): ESB
         let prefix = "";
         if (litest) prefix += litestImport(litestSpecifier);
         if (meta) {
-          const url = new URL(`file://${args.path.replace(/\\/g, "/")}`).href;
+          const url = pathToFileURL(args.path).href;
           prefix +=
             `var __libuild_import_meta_url = ${JSON.stringify(url)}, ` +
             `__libuild_import_meta_dirname = ${JSON.stringify(Path.dirname(args.path))}, ` +

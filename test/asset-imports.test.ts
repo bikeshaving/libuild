@@ -191,7 +191,7 @@ test("in a test bundle a file import is the path of the original", async () => {
       'import {path, read} from "../src/read.ts";',
       'test("reads", () => {',
       '  assert.equal(read(), "hello");',
-      '  assert.ok(path.endsWith("data/a.txt"));',
+      '  assert.ok(/data[\\\\/]a\\.txt$/.test(path));',
       '});',
       '',
     ].join("\n"),

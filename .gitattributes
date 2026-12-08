@@ -1,0 +1,2 @@
+# Fixtures are compared and edited as text; a CRLF checkout on Windows changes them.
+* text=auto eol=lf
