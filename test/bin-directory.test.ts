@@ -807,6 +807,10 @@ test("a program whose exports names no module publishes none: src is bundled int
   expect(await fileExists(Path.join(dir, "dist", "cli.js"))).toBe(false);
   expect(await fileExists(Path.join(dir, "dist", "words.js"))).toBe(false);
   expect(await fileExists(Path.join(dir, "dist", "relay.worker.js"))).toBe(true);
+  // Nothing can be imported, so no declaration is written - for the worker,
+  // or for the src modules that went into the program.
+  const built = await FS.readdir(Path.join(dir, "dist"), {recursive: true});
+  expect(built.filter((name) => name.endsWith(".d.ts"))).toEqual([]);
   // And the program still runs: its src/ went into it.
   const ran = spawnSync("node", [Path.join(dir, "dist", "bin", "tool.js")], {encoding: "utf-8"});
   expect(ran.stdout.trim()).toBe("hello");

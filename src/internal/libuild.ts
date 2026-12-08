@@ -1274,6 +1274,9 @@ export async function build(cwd: string, save: boolean = false): Promise<{distPk
   };
 
   const mainEntry = detectMainEntry(pkg, srcEntries.filter((entry) => !isWorkerEntry(entry)));
+  // Whether anything in src/ can be imported by whoever installs the package.
+  const hasLibrary = srcEntries.some((entry) =>
+    !isWorkerEntry(entry) && (entry === mainEntry || !binSrcEntries(pkg.bin).includes(entry)));
 
   console.info("  Found entries:", entries.join(", "));
   console.info("  Main entry:", mainEntry ?? "(none - no root export)");
@@ -1439,10 +1442,14 @@ export async function build(cwd: string, save: boolean = false): Promise<{distPk
           // Generate TypeScript declarations for src entries
           // rootDir: srcDir + outDir: distDir means src/x.ts -> dist/x.d.ts
           // and src/bin/x.ts -> dist/bin/x.d.ts (flat layout)
+          // Only checked, not written, when the package has no library:
+          // its src entries are all workers, loaded by path, and nothing
+          // could import a declaration.
           ...(srcEntryPoints.length > 0 ? [dtsPlugin({
             outDir: distDir,
             rootDir: srcDir,
-            entryPoints: srcEntryPoints
+            entryPoints: srcEntryPoints,
+            checkOnly: !hasLibrary
           })] : []),
           // Type-check the bin entries. No declarations: a bin is run, not
           // imported, and has no export for a declaration to describe.
