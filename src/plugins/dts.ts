@@ -11,6 +11,12 @@ export interface TypeScriptPluginOptions {
   outDir: string;
   rootDir: string;
   entryPoints: string[];
+  /**
+   * Type-check the files and report what is wrong, but write no .d.ts.
+   * For bins: a program is run, never imported, so nothing could read its
+   * declaration - but its type errors are still worth hearing about.
+   */
+  checkOnly?: boolean;
 }
 
 // libuild's ambient declaration of import.meta.litest, beside this module in
@@ -144,6 +150,7 @@ const immutableSourceFiles = new Map<string, any>();
 
         // Ensure output directory exists
         await FS.mkdir(options.outDir, { recursive: true });
+        const checkOnly = options.checkOnly === true;
 
         // Resolve symlinks in paths to ensure consistency
         // (e.g., /tmp -> /private/tmp on macOS)
@@ -252,7 +259,9 @@ const immutableSourceFiles = new Map<string, any>();
             result.warnings.push({
               id: "typescript-type-errors",
               pluginName: "dts",
-              text: `TypeScript reported ${typeErrors.length} error(s) while generating declarations (declarations were still written):\n${text}`,
+              text: checkOnly
+                ? `TypeScript reported ${typeErrors.length} error(s):\n${text}`
+                : `TypeScript reported ${typeErrors.length} error(s) while generating declarations (declarations were still written):\n${text}`,
               location: null,
               notes: [],
               detail: undefined
@@ -271,7 +280,7 @@ const immutableSourceFiles = new Map<string, any>();
 
           // Declarations for the bundle's files only; the rest of the program
           // is there to be seen, not emitted.
-          const emitDiagnostics = resolvedTsFiles.flatMap((file) => {
+          const emitDiagnostics = checkOnly ? [] : resolvedTsFiles.flatMap((file) => {
             const sourceFile = program.getSourceFile(file);
             return sourceFile ? program.emit(sourceFile, writeFile).diagnostics : [];
           });
@@ -302,6 +311,8 @@ const immutableSourceFiles = new Map<string, any>();
             detail: undefined
           });
         }
+
+        if (checkOnly) return;
 
         // Add triple-slash references to JS files for Deno compatibility
         await addTripleSlashReferences(resolvedTsFiles, resolvedOutDir, resolvedRootDir);

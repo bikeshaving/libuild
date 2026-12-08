@@ -1393,11 +1393,13 @@ export async function build(cwd: string, save: boolean = false): Promise<{distPk
             rootDir: srcDir,
             entryPoints: srcEntryPoints
           })] : []),
-          // Generate TypeScript declarations for bin entries
+          // Type-check the bin entries. No declarations: a bin is run, not
+          // imported, and has no export for a declaration to describe.
           ...(binEntryPoints.length > 0 ? [dtsPlugin({
             outDir: distBinDir,
             rootDir: binDir,
-            entryPoints: binEntryPoints
+            entryPoints: binEntryPoints,
+            checkOnly: true
           })] : [])
         ],
       });

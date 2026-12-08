@@ -272,11 +272,10 @@ console.log(helper());
   ).then(() => true, () => false);
   expect(srcDtsExists).toBe(false);
 
-  // bin .d.ts should exist in dist
-  const binDtsExists = await FS.stat(
-    Path.join(testDir, "dist", "bin", "cli.d.ts")
-  ).then(() => true, () => false);
-  expect(binDtsExists).toBe(true);
+  // A bin is run, not imported: it is built, with no declaration.
+  const exists = (path: string): Promise<boolean> => FS.stat(path).then(() => true, () => false);
+  expect(await exists(Path.join(testDir, "dist", "bin", "cli.js"))).toBe(true);
+  expect(await exists(Path.join(testDir, "dist", "bin", "cli.d.ts"))).toBe(false);
 }, 60000);  // builds a fixture - beyond bun's 5s default under load
 
 test("a file TypeScript names with forward slashes is inside a Windows directory", async () => {

@@ -65,13 +65,8 @@ test("bin directory detection and build", async () => {
   expect(await fileExists(Path.join(distBinDir, "cli.js"))).toBe(true);
   expect(await fileExists(Path.join(distBinDir, "cli.cjs"))).toBe(false); // No CJS for bin
   
-  // TypeScript declarations might not be available in test environment
-  const hasBinDts = await fileExists(Path.join(distBinDir, "cli.d.ts"));
-  if (hasBinDts) {
-    console.log("✓ TypeScript declarations generated for bin");
-  } else {
-    console.log("⚠ TypeScript declarations not available for bin (tsc not found)");
-  }
+  // A bin is run, not imported: no declaration is written for it.
+  expect(await fileExists(Path.join(distBinDir, "cli.d.ts"))).toBe(false);
 
   // Check executable permissions
   const binStat = await FS.stat(Path.join(distBinDir, "cli.js"));
@@ -649,3 +644,37 @@ test("a bin export saved by an earlier version is dropped, not carried forward",
 
   await removeTempDir(testDir);
 });
+
+test("a bin gets no declaration, and its type errors are still reported", async () => {
+  const testDir = await createTempDir("bin-no-dts");
+  await FS.mkdir(Path.join(testDir, "src"), {recursive: true});
+  await FS.mkdir(Path.join(testDir, "bin"), {recursive: true});
+  await FS.writeFile(Path.join(testDir, "package.json"), JSON.stringify({
+    name: "bin-no-dts", version: "1.0.0", type: "module", bin: {tool: "bin/tool.ts"},
+  }));
+  await FS.writeFile(Path.join(testDir, "src", "index.ts"), "export const value: number = 1;\n");
+  await FS.writeFile(Path.join(testDir, "bin", "tool.ts"),
+    'import {value} from "../src/index.ts";\nconst wrong: string = value;\nconsole.log(wrong);\n');
+
+  const warned: string[] = [];
+  const realWarn = console.warn;
+  console.warn = (...args: any[]) => { warned.push(args.map(String).join(" ")); };
+  try {
+    await build(testDir, false);
+  } finally {
+    console.warn = realWarn;
+  }
+
+  const binFiles = await FS.readdir(Path.join(testDir, "dist", "bin"));
+  expect(binFiles.filter((name) => name.endsWith(".d.ts"))).toEqual([]);
+  expect(binFiles).toContain("tool.js");
+  // The library's declaration is untouched.
+  expect(await fileExists(Path.join(testDir, "dist", "index.d.ts"))).toBe(true);
+  // The bin is still type-checked.
+  const report = warned.join("\n");
+  expect(report).toContain("TS2322");
+  expect(report).toContain("tool.ts");
+  expect(report).not.toContain("declarations were still written");
+
+  await removeTempDir(testDir);
+}, 60000);
