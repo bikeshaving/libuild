@@ -88,6 +88,18 @@ export async function typeScriptAvailable(rootDir: string): Promise<boolean> {
   }
 }
 
+/**
+ * Whether `file` is inside `dir`. TypeScript names every file with forward
+ * slashes, on Windows too, where the directories this plugin holds have
+ * backslashes - so comparing the two as strings said no declaration belonged
+ * in the output directory, and none was written. Path.relative reads either
+ * separator, and on Windows ignores case. `path` is a parameter for tests.
+ */
+export function isInside(dir: string, file: string, path: Pick<typeof Path, "relative" | "isAbsolute"> = Path): boolean {
+  const relative = path.relative(dir, file);
+  return relative !== "" && relative !== ".." && !/^\.\.[\\/]/.test(relative) && !path.isAbsolute(relative);
+}
+
 export function dtsPlugin(options: TypeScriptPluginOptions): ESBuild.Plugin {
   return {
     name: "dts",
@@ -148,9 +160,9 @@ const immutableSourceFiles = new Map<string, any>();
         const inputs = Object.keys(result.metafile?.inputs ?? {}).map((input) => Path.resolve(absWorkingDir, input));
         const tsFiles = [...new Set([...entryFiles, ...inputs])]
           .filter(file => (file.endsWith('.ts') || file.endsWith('.tsx')) && !file.endsWith('.d.ts'))
-          .filter(file => !file.includes(`${Path.sep}node_modules${Path.sep}`))
+          .filter(file => !/[\\/]node_modules[\\/]/.test(file))
           .map(f => fs.realpathSync(f))
-          .filter(f => f.startsWith(resolvedRootDir + Path.sep));
+          .filter(f => isInside(resolvedRootDir, f));
 
         if (tsFiles.length === 0) {
           return;
@@ -195,7 +207,7 @@ const immutableSourceFiles = new Map<string, any>();
           const host = TS.createCompilerHost(compilerOptions);
           const realGetSourceFile = host.getSourceFile.bind(host);
           host.getSourceFile = (fileName: string, languageVersion: any, ...rest: any[]) => {
-            const immutable = fileName.includes(`${Path.sep}node_modules${Path.sep}`) ||
+            const immutable = /[\\/]node_modules[\\/]/.test(fileName) ||
               /[\\/]typescript[\\/]lib[\\/]/.test(fileName);
             if (!immutable) return realGetSourceFile(fileName, languageVersion, ...rest);
             // A parse depends on the compiler and the language settings, which
@@ -223,7 +235,7 @@ const immutableSourceFiles = new Map<string, any>();
           // build's to report. Per file, so program-wide diagnostics - a test
           // lying outside rootDir - are not reported either.
           const typeErrors = program.getSourceFiles()
-            .filter((sf) => fs.realpathSync(sf.fileName).startsWith(resolvedRootDir + Path.sep))
+            .filter((sf) => isInside(resolvedRootDir, fs.realpathSync(sf.fileName)))
             .flatMap((sf) => [...program.getSyntacticDiagnostics(sf), ...program.getSemanticDiagnostics(sf)])
             .filter((d) => d.category === TS.DiagnosticCategory.Error)
             // TS6059, a file outside rootDir, comes from the rootDir set here
@@ -249,7 +261,7 @@ const immutableSourceFiles = new Map<string, any>();
           // This can happen when files import from outside rootDir (e.g., bin importing from src)
           const writeFile: TS.WriteFileCallback = (fileName, data, writeByteOrderMark, onError, sourceFiles) => {
             // Only write files that would go into the outDir
-            if (!fileName.startsWith(resolvedOutDir + Path.sep)) {
+            if (!isInside(resolvedOutDir, fileName)) {
               return; // Skip files outside outDir
             }
             TS.sys.writeFile(fileName, data, writeByteOrderMark);

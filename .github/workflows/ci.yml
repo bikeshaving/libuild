@@ -1,0 +1,47 @@
+name: CI
+
+# The suite on every platform libuild claims to run on. The Release workflow
+# runs it on Linux alone, which is how a build that wrote no declarations on
+# Windows went to npm unnoticed.
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: test (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: oven-sh/setup-bun@v2
+
+      # Without deno on PATH the suite's deno test skips itself.
+      - uses: denoland/setup-deno@v2
+        with:
+          deno-version: v2.x
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+
+      - run: bun install
+
+      # The suite's fixtures link node_modules/@b9g/libuild at ./dist, which
+      # is gitignored - build it first.
+      - run: bun run src/cli.ts
+
+      - run: bun run test:all

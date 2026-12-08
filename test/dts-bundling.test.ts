@@ -277,3 +277,17 @@ console.log(helper());
   ).then(() => true, () => false);
   expect(binDtsExists).toBe(true);
 }, 60000);  // builds a fixture - beyond bun's 5s default under load
+
+test("a file TypeScript names with forward slashes is inside a Windows directory", async () => {
+  const {isInside} = await import("../src/plugins/dts.ts");
+  const out = "D:\\a\\riposte\\riposte\\dist\\src";
+  // TypeScript's name for a declaration it is about to write.
+  expect(isInside(out, "D:/a/riposte/riposte/dist/src/index.d.ts", Path.win32)).toBe(true);
+  expect(isInside(out, "d:/a/riposte/riposte/dist/src/impl/util.d.ts", Path.win32)).toBe(true);
+  expect(isInside(out, "D:/a/riposte/riposte/dist/bin/riposte.d.ts", Path.win32)).toBe(false);
+  expect(isInside(out, "D:/a/riposte/riposte/dist/src", Path.win32)).toBe(false);
+  expect(isInside(out, "C:/a/riposte/riposte/dist/src/index.d.ts", Path.win32)).toBe(false);
+  // A name that only begins with two dots is still inside.
+  expect(isInside("/p/dist", "/p/dist/..hidden/index.d.ts", Path.posix)).toBe(true);
+  expect(isInside("/p/dist", "/p/dist-other/index.d.ts", Path.posix)).toBe(false);
+});
