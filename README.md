@@ -36,9 +36,9 @@ libuild publish
 ## Convention = Configuration
 
 ### Entry Points
-- **Library modules**: All top-level `.js`/`.ts` files in `src/` (excluding `_` prefixed files)
+- **Library modules**: All top-level `.js`/`.ts` files in `src/` (excluding `_` prefixed files). Each becomes a subpath export. To publish fewer, name them: with `"exports": {".": "./src/index.ts"}` only `index` is an entry, and the rest of `src/` is bundled into it. A package that has a program and no `exports` is warned, since an application's `src/` is rarely meant to be imported file by file
 - **Workers**: A `src/<name>.worker.ts` is built to `dist/<name>.worker.js` but left out of `exports`. It is for code that is loaded by file path - `new Worker(new URL("./decode.worker.js", import.meta.url), {type: "module"})` - which never goes through the exports map, so there is nothing to make public. ESM only.
-- **CLI binaries**: Files in `bin/` are built to `dist/bin/` with a launcher line that picks the runtime. `libuild compile` makes standalone binaries of the ones written for Bun
+- **CLI binaries**: Files in `bin/` are built to `dist/bin/` with a launcher line that picks the runtime. `libuild compile` makes standalone binaries of the ones written for Bun. A program is run, not imported: a file in `bin/`, or a `src/` file the `bin` field names, gets no entry in `exports`, and a file in `bin/` gets no `.d.ts` (it is still type-checked)
 - **UMD builds**: If `src/umd.ts` exists, creates browser-compatible UMD build
 
 ### Output Structure
@@ -50,7 +50,7 @@ libuild publish
 - **Module augmentation**: `declare module` blocks are preserved in .d.ts output
 - **Code splitting**: Dynamic imports create chunks in `dist/_chunks/`
 - **Source maps**: each built file gets a `.map` next to it, so `node --enable-source-maps` points stack traces at the `.ts` line. The output itself is not minified, so it can be read and patched. The maps leave out the source text, which keeps the package small.
-- **Clean package.json**: Optimized for consumers (no dev scripts)
+- **Clean package.json**: Optimized for consumers (no dev scripts, no `devDependencies`)
 
 ### File Imports
 ```ts
@@ -85,7 +85,7 @@ An import with `{type: "file"}` gives the file's path as a string; nothing is re
 - **--save mode**: Root package.json updated to point to `./dist/*` artifacts for npm link
 - **Dist package.json**: Clean consumer-ready version with root-relative paths
 - **Bin paths**: Automatically transformed from `src/` references to built artifacts
-- **Exports field**: Generated for all entry points with proper types-first ordering
+- **Exports field**: Generated for every library entry point, types first; programs are left out
 
 ## Examples
 
@@ -133,7 +133,7 @@ dist/
   cli.js           # Compiled CLI (dual-runtime shebang, executable)
   cli.cjs
   cli.d.ts
-  package.json     # bin: { "mytool": "cli.js" }
+  package.json     # bin: { "mytool": "cli.js" }; exports has "." but no "./cli"
 ```
 
 ### ESM-Only Library

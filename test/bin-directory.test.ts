@@ -678,3 +678,109 @@ test("a bin gets no declaration, and its type errors are still reported", async 
 
   await removeTempDir(testDir);
 }, 60000);
+
+async function programProject(name: string, manifest: Record<string, unknown>, files: Record<string, string>): Promise<string> {
+  const dir = await createTempDir(name);
+  await FS.writeFile(Path.join(dir, "package.json"), JSON.stringify({name, version: "1.0.0", type: "module", ...manifest}, null, 2));
+  for (const [file, contents] of Object.entries(files)) {
+    await FS.mkdir(Path.dirname(Path.join(dir, file)), {recursive: true});
+    await FS.writeFile(Path.join(dir, file), contents);
+  }
+  return dir;
+}
+
+async function buildWarnings(dir: string, save = false): Promise<string> {
+  const warned: string[] = [];
+  const realWarn = console.warn;
+  console.warn = (...args: any[]) => { warned.push(args.map(String).join(" ")); };
+  try {
+    await build(dir, save);
+  } finally {
+    console.warn = realWarn;
+  }
+  return warned.join("\n");
+}
+
+test("a src file the bin field names is built, with no export, whatever the exports say", async () => {
+  const dir = await programProject("src-program", {
+    bin: {tool: "./dist/cli.js"},
+    // What an earlier --save left behind: the program exported beside the library.
+    exports: {
+      ".": {types: "./dist/index.d.ts", import: "./dist/index.js"},
+      "./cli": {types: "./dist/cli.d.ts", import: "./dist/cli.js"},
+      "./cli.js": {types: "./dist/cli.d.ts", import: "./dist/cli.js"},
+    },
+  }, {
+    "src/index.ts": "export const value = 1;\n",
+    "src/cli.ts": 'import {value} from "./index.ts";\nconsole.log(value);\n',
+  });
+
+  // Twice: the first --save takes "./cli" out of the root exports, leaving
+  // only "." - and the program must still be built on the second.
+  for (let i = 0; i < 2; i++) {
+    await build(dir, true);
+    for (const manifest of [Path.join(dir, "dist", "package.json"), Path.join(dir, "package.json")]) {
+      const pkg = await readJSON(manifest);
+      expect(Object.keys(pkg.exports).filter((key) => key.includes("cli"))).toEqual([]);
+      expect(pkg.exports["."]).toBeDefined();
+      expect(pkg.bin.tool).toMatch(/cli\.js$/);
+    }
+    expect((await FS.readFile(Path.join(dir, "dist", "cli.js"), "utf-8")).startsWith("#!")).toBe(true);
+    await FS.rm(Path.join(dir, "dist"), {recursive: true});
+  }
+
+  await removeTempDir(dir);
+}, 60000);
+
+test("a program that is also the package's main module keeps its export", async () => {
+  const dir = await programProject("main-program", {bin: {tool: "src/index.ts"}}, {
+    "src/index.ts": "export const value = 1;\nconsole.log(value);\n",
+  });
+  await build(dir, false);
+  const pkg = await readJSON(Path.join(dir, "dist", "package.json"));
+  expect(pkg.exports["."]).toBeDefined();
+  await removeTempDir(dir);
+}, 60000);
+
+test("the built manifest has no devDependencies", async () => {
+  const dir = await programProject("no-dev-deps", {
+    dependencies: {commander: "^15.0.0"},
+    devDependencies: {typescript: "^5.0.0"},
+    peerDependencies: {esbuild: "*"},
+  }, {"src/index.ts": "export const value = 1;\n"});
+  await build(dir, false);
+  const pkg = await readJSON(Path.join(dir, "dist", "package.json"));
+  expect(pkg.devDependencies).toBeUndefined();
+  expect(pkg.dependencies).toEqual({commander: "^15.0.0"});
+  expect(pkg.peerDependencies).toEqual({esbuild: "*"});
+  // The root manifest is the developer's; it keeps them.
+  expect((await readJSON(Path.join(dir, "package.json"))).devDependencies).toEqual({typescript: "^5.0.0"});
+  await removeTempDir(dir);
+}, 60000);
+
+test("a package with a program and no exports is warned that every src file is published", async () => {
+  const files = {
+    "src/index.ts": "export const value = 1;\n",
+    "src/editor.ts": "export const editor = 2;\n",
+    "src/buffer.ts": "export const buffer = 3;\n",
+    "bin/tool.ts": 'console.log("tool");\n',
+  };
+  const app = await programProject("app-no-exports", {bin: {tool: "bin/tool.ts"}}, files);
+  const warned = await buildWarnings(app);
+  expect(warned).toContain('has no "exports"');
+  expect(warned).toContain("all 3 top-level files");
+  expect(Object.keys((await readJSON(Path.join(app, "dist", "package.json"))).exports)).toContain("./editor");
+  await removeTempDir(app);
+
+  // Naming the export is the answer, and quiets it.
+  const named = await programProject("app-exports", {bin: {tool: "bin/tool.ts"}, exports: {".": "./src/index.ts"}}, files);
+  expect(await buildWarnings(named)).not.toContain('has no "exports"');
+  expect(Object.keys((await readJSON(Path.join(named, "dist", "package.json"))).exports)).not.toContain("./editor");
+  await removeTempDir(named);
+
+  // A library of several modules, with no program, is what the default is for.
+  const {"bin/tool.ts": _tool, ...modules} = files;
+  const library = await programProject("lib-no-exports", {}, modules);
+  expect(await buildWarnings(library)).not.toContain('has no "exports"');
+  await removeTempDir(library);
+}, 120000);

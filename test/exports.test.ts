@@ -437,11 +437,9 @@ test("path mapping fixes for dist package.json exports", async () => {
     require: "./index.cjs"
   });
 
-  expect(distPkg.exports["./cli"]).toEqual({
-    types: "./cli.d.ts",
-    import: "./cli.js",
-    require: "./cli.cjs"
-  });
+  // src/cli is the package's bin: a program, so it is built but not exported.
+  expect(distPkg.exports["./cli"]).toBeUndefined();
+  expect(distPkg.exports["./cli.js"]).toBeUndefined();
 
   await removeTempDir(testDir);
 }, 60000);  // builds a fixture - beyond bun's 5s default under load

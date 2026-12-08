@@ -343,7 +343,24 @@ function checkIfExportIsStale(exportKey: string, exportValue: any, entries: stri
   return entryName ? !entries.includes(entryName) : false;
 }
 
-async function generateExports(entries: string[], mainEntry: string | undefined, options: BuildOptions, existingExports: any = {}, distDir?: string): Promise<{exports: any, staleExports: string[]}> {
+/**
+ * The top-level src entries that package.json's bin field names: programs
+ * that happen to live in src/ rather than bin/. ("cli" for "./dist/cli.js",
+ * "src/cli.ts" or "cli.js"; nothing for "bin/tool.js".)
+ */
+export function binSrcEntries(bin: unknown): string[] {
+  const paths = typeof bin === "string" ? [bin] : bin && typeof bin === "object" ? Object.values(bin) : [];
+  const names = new Set<string>();
+  for (const path of paths) {
+    if (typeof path !== "string") continue;
+    const built = transformBinPaths(path);
+    const match = typeof built === "string" ? built.match(/^([^/]+)\.js$/) : null;
+    if (match) names.add(match[1]);
+  }
+  return [...names];
+}
+
+async function generateExports(entries: string[], mainEntry: string | undefined, options: BuildOptions, existingExports: any = {}, distDir?: string, programs: string[] = []): Promise<{exports: any, staleExports: string[]}> {
   const exports: any = {};
   const staleExports: string[] = [];
 
@@ -501,16 +518,21 @@ async function generateExports(entries: string[], mainEntry: string | undefined,
     return existing;
   }
 
+  // Programs: everything in bin/, and a src entry the bin field names -
+  // unless that entry is also the package's main module.
+  const isProgram = (entry: string): boolean =>
+    entry.startsWith("bin/") || (programs.includes(entry) && entry !== mainEntry);
   const binExportKeys = new Set(
-    entries.filter((entry) => entry.startsWith("bin/")).flatMap((entry) => [`./${entry}`, `./${entry}.js`])
+    entries.filter(isProgram).flatMap((entry) => [`./${entry}`, `./${entry}.js`])
   );
 
   // First, expand all existing exports and detect stale ones
   // The expandExistingExport function will handle validation
   for (const [key, value] of Object.entries(existingExports)) {
     // A bin is a program to run, not a module to import, so it has no
-    // export. Earlier versions gave it one, and --save wrote that into the
-    // root manifest; it is dropped here rather than carried forward.
+    // export - in bin/ or in src/. Earlier versions gave it one, and --save
+    // wrote that into the root manifest; it is dropped here rather than
+    // carried forward.
     if (binExportKeys.has(key)) continue;
     // Check if this export points to a valid entry
     const isStale = checkIfExportIsStale(key, value, entries);
@@ -535,7 +557,7 @@ async function generateExports(entries: string[], mainEntry: string | undefined,
   for (const entry of entries) {
     if (entry === "umd") continue; // UMD is special
     if (isWorkerEntry(entry)) continue;
-    if (entry.startsWith("bin/")) continue; // run, never imported
+    if (isProgram(entry)) continue; // run, never imported
 
     const key = `./${entry}`;
 
@@ -995,7 +1017,8 @@ async function cleanPackageJSON(pkg: PackageJSON, mainEntry: string | undefined,
     "bin",
     "scripts",
     "dependencies",
-    "devDependencies",
+    // Not devDependencies: nothing installs them for a published package,
+    // and they say nothing to whoever installs it.
     "peerDependencies",
     "peerDependenciesMeta",
     "optionalDependencies",
@@ -1024,7 +1047,7 @@ async function cleanPackageJSON(pkg: PackageJSON, mainEntry: string | undefined,
         cleaned[field] = transformBinPaths(pkg[field]);
       } else if (pathFields.includes(field)) {
         cleaned[field] = transformSrcToDist(pkg[field]);
-      } else if (field === "dependencies" || field === "devDependencies" || field === "peerDependencies" || field === "optionalDependencies") {
+      } else if (field === "dependencies" || field === "peerDependencies" || field === "optionalDependencies") {
         // Resolve workspace:* dependencies to actual version numbers
         cleaned[field] = await resolveWorkspaceDependencies(pkg[field], cwd);
       } else {
@@ -1211,6 +1234,11 @@ export async function build(cwd: string, save: boolean = false): Promise<{distPk
   for (const worker of allSrcFiles.filter(isWorkerEntry)) {
     if (!srcEntries.includes(worker)) srcEntries.push(worker);
   }
+  // A src file the bin field names is built whatever the exports say: it
+  // has no export of its own to bring it in.
+  for (const program of binSrcEntries(pkg.bin)) {
+    if (allSrcFiles.includes(program) && !srcEntries.includes(program)) srcEntries.push(program);
+  }
   
   // Combine entries, prefixing bin entries to distinguish them
   const allBinEntries = binEntries.map(entry => ({ name: entry, source: 'top-level' }));
@@ -1239,6 +1267,18 @@ export async function build(cwd: string, save: boolean = false): Promise<{distPk
 
   console.info("  Found entries:", entries.join(", "));
   console.info("  Main entry:", mainEntry ?? "(none - no root export)");
+  // With no exports field every top-level file in src/ is an entry and a
+  // public subpath - what a library of several modules wants. A package
+  // with a program is more likely an application whose src/ is its own
+  // business: dim published 40 subpaths this way without meaning to.
+  const modules = srcEntries.filter((entry) => !isWorkerEntry(entry) && !binSrcEntries(pkg.bin).includes(entry));
+  if (authorExports === undefined && modules.length > 1 && (allBinEntries.length > 0 || pkg.bin !== undefined)) {
+    console.warn(
+      `⚠️  WARNING: package.json has no "exports", so all ${modules.length} top-level files in src/ are built as entries and published as subpaths ` +
+      `(${modules.slice(0, 3).map((entry) => `./${entry}`).join(", ")}${modules.length > 3 ? ", ..." : ""}).\n` +
+      `   If only some are meant to be imported, name them: "exports": {".": "./src/index.ts"} publishes index alone.`
+    );
+  }
   if (options.formats.cjs) {
     console.info("  Formats: ESM, CJS" + (options.formats.umd ? ", UMD" : ""));
   } else {
@@ -1553,7 +1593,7 @@ export async function build(cwd: string, save: boolean = false): Promise<{distPk
   // Generate package.json
   console.info("  Generating package.json...");
   const cleanedPkg = await cleanPackageJSON(pkg, mainEntry, options, cwd, distDir);
-  const exportsResult = await generateExports(entries, mainEntry, options, pkg.exports, distDir);
+  const exportsResult = await generateExports(entries, mainEntry, options, pkg.exports, distDir, binSrcEntries(pkg.bin));
 
   // Add ambient .d.ts files to exports BEFORE fixExportsForDist
   for (const dtsFile of ambientDtsFiles) {

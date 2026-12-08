@@ -2,6 +2,25 @@
 
 All notable changes to this project will be documented in this file.
 
+## Unreleased
+
+### Changed
+- **A bin has no export and no declaration.** A program is run, not imported. Every file in `bin/` was given `./bin/<name>` and `./bin/<name>.js` in `exports`, and a `dist/bin/<name>.d.ts`; a `src/` file named by the `bin` field was exported as `./<name>`. None of these are generated now, and ones an earlier `--save` wrote into the root `package.json` are removed on the next `--save`. The `bin` field and the built files are unchanged, a bin's source is still type-checked, and a `src/` program keeps its `.d.ts` like any other file in `src/`. A program that is also the package's main module keeps `"."`. Anything importing `<package>/bin/<name>` or a `src/` program's subpath stops resolving.
+- **A `src/` file the `bin` field names is always built**, whatever `exports` says; it no longer needs an export of its own to be an entry.
+- **The built `package.json` has no `devDependencies`.** Nothing installs them for a published package. The root manifest is untouched.
+- **A package with a program and no `exports` is warned** that every top-level file in `src/` is being built as an entry and published as a subpath, and told that `"exports": {".": "./src/index.ts"}` publishes `index` alone. A library with no program is not warned; that is what the default is for.
+
+### Fixed
+- **`libuild build` on Windows wrote no declarations and failed.** TypeScript names the files it emits with forward slashes; the declaration step compared those names to a directory with backslashes, wrote nothing, and the build then failed its own check: "Declarations are missing". Found by riposte's Windows CI.
+- **`--save` on Windows wrote `bin` and `typings` with backslashes** (`./dist\cli.js`).
+- **On Windows, `import.meta.litest` drew a type error in every file that used it**, because libuild's own declaration of it was looked for at a path that named nothing.
+- **On Windows, `libuild publish` and `libuild stage` could not start npm**, which there is a batch file and needs a shell.
+- **A test file's `import.meta.url` is a proper file URL** on Windows, and for a path with characters a URL escapes.
+- **`libuild archive` names its tarball relative to `build/`**, so a GNU tar on a Windows PATH does not read `C:\...` as a remote host.
+
+### Internal
+- The suite runs on Linux, macOS and Windows on every push (`.github/workflows/ci.yml`). The Release workflow ran it on Linux alone.
+
 ## [0.2.35] - 2026-12-05
 
 ### Added

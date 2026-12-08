@@ -648,11 +648,9 @@ test("comprehensive build verification for multi-entry project", async () => {
   });
 
   // Individual entry exports
-  expect(distPkg.exports["./cli"]).toEqual({
-    types: "./cli.d.ts",
-    import: "./cli.js",
-    require: "./cli.cjs"
-  });
+  // src/cli is the package's bin: a program, so it is built but not exported.
+  expect(distPkg.exports["./cli"]).toBeUndefined();
+  expect(distPkg.exports["./cli.js"]).toBeUndefined();
 
   expect(distPkg.exports["./utils"]).toEqual({
     types: "./utils.d.ts",
