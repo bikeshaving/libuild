@@ -1,6 +1,7 @@
 import {test, expect} from "../src/test.ts";
 import * as FS from "fs/promises";
 import * as Path from "path";
+import {spawnSync} from "child_process";
 
 // Windows keeps no executable bit for a file to have.
 const HAS_MODE_BITS = process.platform !== "win32";
@@ -784,3 +785,61 @@ test("a package with a program and no exports is warned that every src file is p
   expect(await buildWarnings(library)).not.toContain('has no "exports"');
   await removeTempDir(library);
 }, 120000);
+
+test("a program whose exports names no module publishes none: src is bundled into the bin", async () => {
+  const dir = await programProject("program-only", {
+    bin: {tool: "bin/tool.ts"},
+    exports: {"./package.json": "./package.json"},
+  }, {
+    "src/cli.ts": 'import {greeting} from "./words.ts";\nexport const main = (): void => { console.log(greeting); };\n',
+    "src/words.ts": 'export const greeting: string = "hello";\n',
+    "src/relay.worker.ts": 'export const relayed = true;\n',
+    "bin/tool.ts": 'import {main} from "../src/cli.ts";\nmain();\n',
+  });
+
+  const warned = await buildWarnings(dir);
+  expect(warned).not.toContain('has no "exports"');
+  const pkg = await readJSON(Path.join(dir, "dist", "package.json"));
+  expect(Object.keys(pkg.exports)).toEqual(["./package.json"]);
+  expect(pkg.bin).toEqual({tool: "bin/tool.js"});
+  expect(pkg.main).toBeUndefined();
+  // No module of src/ is a file of its own, bar the worker, which is loaded by path.
+  expect(await fileExists(Path.join(dir, "dist", "cli.js"))).toBe(false);
+  expect(await fileExists(Path.join(dir, "dist", "words.js"))).toBe(false);
+  expect(await fileExists(Path.join(dir, "dist", "relay.worker.js"))).toBe(true);
+  // And the program still runs: its src/ went into it.
+  const ran = spawnSync("node", [Path.join(dir, "dist", "bin", "tool.js")], {encoding: "utf-8"});
+  expect(ran.stdout.trim()).toBe("hello");
+
+  await removeTempDir(dir);
+}, 60000);
+
+test("a program with no library still has its src type-checked", async () => {
+  const dir = await programProject("program-only-typed", {
+    bin: {tool: "bin/tool.ts"},
+    exports: {"./package.json": "./package.json"},
+  }, {
+    "src/cli.ts": 'export const count: number = "three";\n',
+    "bin/tool.ts": 'import {count} from "../src/cli.ts";\nconsole.log(count);\n',
+  });
+  const warned = await buildWarnings(dir);
+  expect(warned).toContain("TS2322");
+  expect(warned).toContain("cli.ts");
+  await removeTempDir(dir);
+}, 60000);
+
+test("exports naming only the manifest still means index, for a library that has one", async () => {
+  const dir = await programProject("index-library", {
+    bin: {tool: "bin/tool.ts"},
+    exports: {"./package.json": "./package.json"},
+  }, {
+    "src/index.ts": "export const value = 1;\n",
+    "src/other.ts": "export const other = 2;\n",
+    "bin/tool.ts": 'console.log("tool");\n',
+  });
+  await build(dir, false);
+  const pkg = await readJSON(Path.join(dir, "dist", "package.json"));
+  expect(pkg.exports["."]).toBeDefined();
+  expect(pkg.exports["./other"]).toBeUndefined();
+  await removeTempDir(dir);
+}, 60000);

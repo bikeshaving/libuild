@@ -1224,7 +1224,17 @@ export async function build(cwd: string, save: boolean = false): Promise<{distPk
     } else {
       // Only "." export pointing to index, or package.json/bin exports only
       // Use only index for better code splitting
-      srcEntries = allSrcFiles.includes("index") ? ["index"] : allSrcFiles;
+      if (allSrcFiles.includes("index")) {
+        srcEntries = ["index"];
+      } else if (!dotExport && (binEntries.length > 0 || binSrcEntries(pkg.bin).length > 0)) {
+        // A program whose exports names no module - {"./package.json": ...}
+        // and nothing else - has no library to publish. Its src/ is bundled
+        // into the program, and no file of it becomes a subpath. (Parkour
+        // published eleven this way, having exported nothing.)
+        srcEntries = [];
+      } else {
+        srcEntries = allSrcFiles;
+      }
     }
   } else {
     // No exports field at all - this is likely a multi-entry library
@@ -1276,7 +1286,8 @@ export async function build(cwd: string, save: boolean = false): Promise<{distPk
     console.warn(
       `⚠️  WARNING: package.json has no "exports", so all ${modules.length} top-level files in src/ are built as entries and published as subpaths ` +
       `(${modules.slice(0, 3).map((entry) => `./${entry}`).join(", ")}${modules.length > 3 ? ", ..." : ""}).\n` +
-      `   If only some are meant to be imported, name them: "exports": {".": "./src/index.ts"} publishes index alone.`
+      `   If only some are meant to be imported, name them: "exports": {".": "./src/index.ts"} publishes index alone.\n` +
+      `   If none are, say so: "exports": {"./package.json": "./package.json"} publishes the program and no module.`
     );
   }
   if (options.formats.cjs) {
@@ -1435,9 +1446,11 @@ export async function build(cwd: string, save: boolean = false): Promise<{distPk
           })] : []),
           // Type-check the bin entries. No declarations: a bin is run, not
           // imported, and has no export for a declaration to describe.
+          // When src/ has entries their own step checks src/; when it has
+          // none, src/ is part of the program and is checked with it.
           ...(binEntryPoints.length > 0 ? [dtsPlugin({
             outDir: distBinDir,
-            rootDir: binDir,
+            rootDir: srcEntryPoints.length > 0 ? binDir : cwd,
             entryPoints: binEntryPoints,
             checkOnly: true
           })] : [])
