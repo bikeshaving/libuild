@@ -2,7 +2,7 @@
 
 All notable changes to this project will be documented in this file.
 
-## Unreleased
+## [0.2.36] - 2026-12-08
 
 ### Changed
 - **A bin has no export and no declaration.** A program is run, not imported. Every file in `bin/` was given `./bin/<name>` and `./bin/<name>.js` in `exports`, and a `dist/bin/<name>.d.ts`; a `src/` file named by the `bin` field was exported as `./<name>`. None of these are generated now, and ones an earlier `--save` wrote into the root `package.json` are removed on the next `--save`. The `bin` field and the built files are unchanged, a bin's source is still type-checked, and a `src/` program keeps its `.d.ts` like any other file in `src/`. A program that is also the package's main module keeps `"."`. Anything importing `<package>/bin/<name>` or a `src/` program's subpath stops resolving.
