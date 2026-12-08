@@ -86,18 +86,15 @@ test("bin directory detection and build", async () => {
   // Check package.json was generated correctly
   const distPkg = await readJSON(Path.join(distDir, "package.json"));
 
-  // Should have exports for both src and bin entries
+  // The src entry has an export; the bin, which is run and not imported, has none.
   expect(distPkg.exports["."]).toEqual({
     types: "./index.d.ts",
     import: "./index.js",
     require: "./index.cjs"
   });
 
-  expect(distPkg.exports["./bin/cli"]).toEqual({
-    types: "./bin/cli.d.ts",
-    import: "./bin/cli.js"
-    // No require field for bin entries
-  });
+  expect(distPkg.exports["./bin/cli"]).toBeUndefined();
+  expect(distPkg.exports["./bin/cli.js"]).toBeUndefined();
 
   // Cleanup
   await removeTempDir(testDir);
@@ -219,16 +216,12 @@ test("mixed src and bin entries with exports", async () => {
     require: "./api.cjs"
   });
 
-  // Should have exports for all bin entries (ESM only)
-  expect(distPkg.exports["./bin/cli"]).toEqual({
-    types: "./bin/cli.d.ts",
-    import: "./bin/cli.js"
-  });
+  // A bin is run, not imported: it has no export.
+  expect(distPkg.exports["./bin/cli"]).toBeUndefined();
+  expect(distPkg.exports["./bin/cli.js"]).toBeUndefined();
 
-  expect(distPkg.exports["./bin/helper"]).toEqual({
-    types: "./bin/helper.d.ts",
-    import: "./bin/helper.js"
-  });
+  expect(distPkg.exports["./bin/helper"]).toBeUndefined();
+  expect(distPkg.exports["./bin/helper.js"]).toBeUndefined();
 
   // Check actual files exist and have correct permissions
   const distBinDir = Path.join(distDir, "bin");
@@ -418,16 +411,12 @@ test("bin-only package without src files", async () => {
   expect(distPkg.module).toBeUndefined();
   expect(distPkg.types).toBeUndefined();
 
-  // Should have exports for bin entries
-  expect(distPkg.exports["./bin/cli"]).toEqual({
-    types: "./bin/cli.d.ts",
-    import: "./bin/cli.js"
-  });
+  // A bin is run, not imported: it has no export.
+  expect(distPkg.exports["./bin/cli"]).toBeUndefined();
+  expect(distPkg.exports["./bin/cli.js"]).toBeUndefined();
 
-  expect(distPkg.exports["./bin/create"]).toEqual({
-    types: "./bin/create.d.ts",
-    import: "./bin/create.js"
-  });
+  expect(distPkg.exports["./bin/create"]).toBeUndefined();
+  expect(distPkg.exports["./bin/create.js"]).toBeUndefined();
 
   // Should preserve package.json export
   expect(distPkg.exports["./package.json"]).toBe("./package.json");
@@ -627,3 +616,36 @@ test("a bin field naming the TypeScript source points at the built file", async 
 
   await removeTempDir(testDir);
 }, 60000);
+
+test("a bin export saved by an earlier version is dropped, not carried forward", async () => {
+  const testDir = await createTempDir("bin-export-dropped");
+  await FS.mkdir(Path.join(testDir, "src"), {recursive: true});
+  await FS.mkdir(Path.join(testDir, "bin"), {recursive: true});
+  await FS.writeFile(Path.join(testDir, "package.json"), JSON.stringify({
+    name: "bin-export-dropped",
+    version: "1.0.0",
+    type: "module",
+    bin: {tool: "./dist/bin/tool.js"},
+    exports: {
+      ".": {types: "./dist/index.d.ts", import: "./dist/index.js"},
+      "./bin/tool": {types: "./dist/bin/tool.d.ts", import: "./dist/bin/tool.js"},
+      "./bin/tool.js": {types: "./dist/bin/tool.d.ts", import: "./dist/bin/tool.js"},
+      "./package.json": "./package.json",
+    },
+  }, null, 2));
+  await FS.writeFile(Path.join(testDir, "src", "index.ts"), "export const value = 1;\n");
+  await FS.writeFile(Path.join(testDir, "bin", "tool.ts"), 'console.log("tool");\n');
+
+  await build(testDir, true);
+
+  for (const manifest of [Path.join(testDir, "dist", "package.json"), Path.join(testDir, "package.json")]) {
+    const pkg = await readJSON(manifest);
+    expect(Object.keys(pkg.exports).filter((key) => key.startsWith("./bin"))).toEqual([]);
+    expect(pkg.exports["."]).toBeDefined();
+    // Still a program to run.
+    expect(pkg.bin.tool).toMatch(/bin\/tool\.js$/);
+  }
+  expect(await fileExists(Path.join(testDir, "dist", "bin", "tool.js"))).toBe(true);
+
+  await removeTempDir(testDir);
+});

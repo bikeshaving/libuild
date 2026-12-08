@@ -348,42 +348,24 @@ async function generateExports(entries: string[], mainEntry: string | undefined,
   const staleExports: string[] = [];
 
   async function createExportEntry(entry: string) {
-    if (entry.startsWith("bin/")) {
-      // Bin entries only get ESM format (no CJS for executables)
-      const binEntry = entry.replace("bin/", "");
-      const exportEntry: any = {};
+    // Regular src entries get both ESM and CJS (if enabled)
+    const exportEntry: any = {};
 
-      // Only include types if .d.ts file exists
-      if (distDir) {
-        const dtsPath = Path.join(distDir, "bin", `${binEntry}.d.ts`);
-        if (await fileExists(dtsPath)) {
-          exportEntry.types = `./bin/${binEntry}.d.ts`;
-        }
+    // Only include types if .d.ts file exists (flat layout: dist root)
+    if (distDir) {
+      const dtsPath = Path.join(distDir, `${entry}.d.ts`);
+      const exists = await fileExists(dtsPath);
+      if (exists) {
+        exportEntry.types = `./src/${entry}.d.ts`;
       }
-
-      exportEntry.import = `./bin/${binEntry}.js`;
-
-      return exportEntry;
-    } else {
-      // Regular src entries get both ESM and CJS (if enabled)
-      const exportEntry: any = {};
-
-      // Only include types if .d.ts file exists (flat layout: dist root)
-      if (distDir) {
-        const dtsPath = Path.join(distDir, `${entry}.d.ts`);
-        const exists = await fileExists(dtsPath);
-        if (exists) {
-          exportEntry.types = `./src/${entry}.d.ts`;
-        }
-      }
-
-      exportEntry.import = `./src/${entry}.js`;
-
-      if (options.formats.cjs) {
-        exportEntry.require = `./src/${entry}.cjs`;
-      }
-      return exportEntry;
     }
+
+    exportEntry.import = `./src/${entry}.js`;
+
+    if (options.formats.cjs) {
+      exportEntry.require = `./src/${entry}.cjs`;
+    }
+    return exportEntry;
   }
 
   // Fabricated types conditions mirror the fileExists guard in
@@ -519,9 +501,17 @@ async function generateExports(entries: string[], mainEntry: string | undefined,
     return existing;
   }
 
+  const binExportKeys = new Set(
+    entries.filter((entry) => entry.startsWith("bin/")).flatMap((entry) => [`./${entry}`, `./${entry}.js`])
+  );
+
   // First, expand all existing exports and detect stale ones
   // The expandExistingExport function will handle validation
   for (const [key, value] of Object.entries(existingExports)) {
+    // A bin is a program to run, not a module to import, so it has no
+    // export. Earlier versions gave it one, and --save wrote that into the
+    // root manifest; it is dropped here rather than carried forward.
+    if (binExportKeys.has(key)) continue;
     // Check if this export points to a valid entry
     const isStale = checkIfExportIsStale(key, value, entries);
     if (isStale) {
@@ -545,6 +535,7 @@ async function generateExports(entries: string[], mainEntry: string | undefined,
   for (const entry of entries) {
     if (entry === "umd") continue; // UMD is special
     if (isWorkerEntry(entry)) continue;
+    if (entry.startsWith("bin/")) continue; // run, never imported
 
     const key = `./${entry}`;
 
