@@ -21,6 +21,8 @@ All notable changes to this project will be documented in this file.
 
 ### Internal
 - The suite runs on Linux, macOS and Windows on every push (`.github/workflows/ci.yml`). The Release workflow ran it on Linux alone.
+- CI compiles a fixture on macOS for darwin, linux and windows on arm64 and x64, packs it with `libuild archive`, and runs each binary on a machine of its own kind with no Bun installed; where Homebrew exists it installs and tests the generated formula from the archive. A binary built on one system for another had never been started.
+- `libuild publish --dry-run` is tested with the CLI under node, which is how it runs once installed.
 
 ## [0.2.35] - 2026-12-05
 
