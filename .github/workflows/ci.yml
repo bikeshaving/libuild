@@ -45,3 +45,108 @@ jobs:
       - run: bun run src/cli.ts
 
       - run: bun run test:all
+
+  # What a Homebrew user or a GitHub release download actually gets: binaries
+  # compiled on ONE machine for every target. The suite only ever runs the
+  # binary for the machine it is on, so a binary built on macOS for Linux, an
+  # Intel Mac or Windows was never started by anything. Here they are built
+  # once, packed, and handed to a runner of each kind.
+  binaries:
+    name: compile for every target (macOS)
+    runs-on: macos-latest
+    defaults:
+      run:
+        working-directory: test/fixtures/release-app
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: oven-sh/setup-bun@v2
+
+      - run: bun install
+        working-directory: .
+
+      - run: bun ../../../src/cli.ts compile darwin-arm64 darwin-x64 linux-arm64 linux-x64 windows-x64
+
+      - run: bun ../../../src/cli.ts archive
+
+      - run: bun ../../../src/cli.ts formula
+
+      # The formula as written, with its GitHub URLs, held to what a tap is.
+      - name: brew audit --strict
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: 1
+          HOMEBREW_NO_INSTALL_CLEANUP: 1
+        run: |
+          brew tap-new --no-git libuild-ci/audit
+          brew trust libuild-ci/audit 2>/dev/null || true
+          cp build/lbcheck.rb "$(brew --repository libuild-ci/audit)/Formula/lbcheck.rb"
+          brew audit --strict --formula libuild-ci/audit/lbcheck
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-app
+          retention-days: 1
+          path: |
+            test/fixtures/release-app/build/*.tar.gz
+            test/fixtures/release-app/build/SHA256SUMS
+            test/fixtures/release-app/build/lbcheck.rb
+
+  run-binary:
+    name: run ${{ matrix.target }} (built on macOS)
+    needs: binaries
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {target: darwin-arm64, os: macos-latest, says: darwin-arm64, brew: true}
+          - {target: darwin-x64, os: macos-15-intel, says: darwin-x64, brew: true}
+          - {target: linux-x64, os: ubuntu-latest, says: linux-x64, brew: true}
+          - {target: linux-arm64, os: ubuntu-24.04-arm, says: linux-arm64, brew: false}
+          - {target: windows-x64, os: windows-latest, says: win32-x64, brew: false}
+    steps:
+      # No checkout and no Bun: the archive is all this machine has.
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-app
+
+      - name: The archive is the one SHA256SUMS names
+        run: |
+          grep " lbcheck-1.2.3-${{ matrix.target }}.tar.gz$" SHA256SUMS > sum.txt
+          cat sum.txt
+          if command -v sha256sum > /dev/null; then sha256sum -c sum.txt; else shasum -a 256 -c sum.txt; fi
+
+      - name: The binary runs, and reads the file embedded in it
+        run: |
+          if command -v bun > /dev/null; then echo "bun is installed here; this would not prove the binary stands alone"; exit 1; fi
+          mkdir run
+          tar -xzf "lbcheck-1.2.3-${{ matrix.target }}.tar.gz" -C run
+          ls -l run
+          version="$(./run/lbcheck --version | tr -d '\r')"
+          echo "version: $version"
+          test "$version" = "1.2.3"
+          said="$(./run/lbcheck | tr -d '\r')"
+          echo "said: $said"
+          test "$said" = "hello from ${{ matrix.says }} --smol"
+
+      # Everything brew does with the formula but the download from GitHub:
+      # the URLs are pointed at the archives here, and a version is given
+      # because there is no release URL left to read it from.
+      - name: brew install and brew test, from the formula
+        if: matrix.brew
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: 1
+          HOMEBREW_NO_INSTALL_CLEANUP: 1
+        run: |
+          if ! command -v brew > /dev/null; then eval "$(/home/linuxbrew/.linuxbrew/bin/brew shellenv)"; fi
+          brew tap-new --no-git libuild-ci/tmp
+          brew trust libuild-ci/tmp 2>/dev/null || true
+          perl -pe 's|https://github.com/example/lbcheck/releases/download/v1\.2\.3/|file://$ENV{PWD}/|; $_ .= qq(  version "1.2.3"\n) if /^  homepage/' lbcheck.rb \
+            > "$(brew --repository libuild-ci/tmp)/Formula/lbcheck.rb"
+          cat "$(brew --repository libuild-ci/tmp)/Formula/lbcheck.rb"
+          brew install libuild-ci/tmp/lbcheck
+          brew test libuild-ci/tmp/lbcheck
+          test "$("$(brew --prefix)/bin/lbcheck" --version)" = "1.2.3"

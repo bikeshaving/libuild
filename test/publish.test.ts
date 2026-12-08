@@ -361,3 +361,30 @@ test("repoSlugFrom parses github remotes in their common shapes", async () => {
   expect(repoSlugFrom({name: "x", version: "1", repository: {url: "https://gitlab.com/o/r"}} as any)).toBeNull();
   expect(repoSlugFrom({name: "x", version: "1"} as any)).toBeNull();
 });
+
+test("publish reaches npm when the CLI runs under node", async () => {
+  // Installed, libuild runs under node, where npm - a batch file on Windows -
+  // cannot be started without a shell. The tests above run the CLI under
+  // Bun, which starts it regardless, so they never saw that.
+  const cli = Path.resolve(import.meta.dirname, "..", "dist", "cli.js");
+  const testDir = await createTempDir("publish-under-node");
+  await FS.mkdir(Path.join(testDir, "src"), {recursive: true});
+  await FS.writeFile(Path.join(testDir, "src", "index.ts"), 'export const test = "value";');
+  await FS.writeFile(Path.join(testDir, "package.json"), JSON.stringify({
+    name: "publish-under-node",
+    version: "1.0.0",
+    type: "module",
+    private: true,
+  }));
+
+  const proc = spawn("node", [cli, "publish", "--dry-run"], {cwd: testDir, stdio: "pipe"});
+  let output = "";
+  proc.stdout?.on("data", (data) => output += data.toString());
+  proc.stderr?.on("data", (data) => output += data.toString());
+  await new Promise((resolve) => proc.on("close", resolve));
+
+  expect(output).not.toContain("ENOENT");
+  expect(output).toContain("npm notice"); // npm ran, and said what it would publish
+
+  await removeTempDir(testDir);
+}, 60000);
