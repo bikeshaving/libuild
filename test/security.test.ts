@@ -18,7 +18,7 @@ test("rejects path traversal in files field", async () => {
     version: "1.0.0",
     main: "dist/index.cjs",
     type: "module",
-    private: true,
+    scripts: {prepublishOnly: "exit 1"},
     files: ["../../../etc/passwd"] // Malicious path traversal
   }));
   
@@ -41,7 +41,7 @@ test("rejects absolute paths in files field", async () => {
     version: "1.0.0",
     main: "dist/index.cjs",
     type: "module",
-    private: true,
+    scripts: {prepublishOnly: "exit 1"},
     files: ["/etc/passwd"] // Absolute path
   }));
   
@@ -65,7 +65,7 @@ test("filters dangerous npm flags", async () => {
     version: "1.0.0",
     main: "dist/index.cjs",
     type: "module",
-    private: true
+    scripts: {prepublishOnly: "exit 1"}
   }));
   
   // Test with dangerous command injection attempt - extra arguments
@@ -105,7 +105,7 @@ test("only allows whitelisted npm flags", async () => {
     version: "1.0.0",
     main: "dist/index.cjs",
     type: "module",
-    private: true
+    scripts: {prepublishOnly: "exit 1"}
   }));
   
   // Test with mix of allowed and disallowed flags
@@ -145,7 +145,7 @@ test("validates flag-value pairs correctly", async () => {
     version: "1.0.0",
     main: "dist/index.cjs",
     type: "module",
-    private: true
+    scripts: {prepublishOnly: "exit 1"}
   }));
   
   // Test that flag-value pairs work correctly

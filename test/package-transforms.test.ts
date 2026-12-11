@@ -151,7 +151,7 @@ test("npm lifecycle scripts are preserved", async () => {
   
   // Scripts should not be copied to dist
   expect(distPkg.scripts).toBeUndefined();
-  expect(distPkg.private).toBeUndefined();
+  expect(distPkg.private).toBe(true);
   
   // Cleanup
   await removeTempDir(testDir);
@@ -466,7 +466,7 @@ test("dev scripts should be filtered out in dist (only npm lifecycle scripts pre
   // Check that scripts are NOT copied to dist package.json
   const distPkg = await readJSON(Path.join(distDir, "package.json"));
   expect(distPkg.scripts).toBeUndefined(); // No scripts copied to dist
-  expect(distPkg.private).toBeUndefined();
+  expect(distPkg.private).toBe(true);
   
   // Check that scripts in root are NOT transformed (no --save)
   const rootPkg = await readJSON(Path.join(testDir, "package.json"));

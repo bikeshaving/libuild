@@ -77,7 +77,7 @@ test("publish command forwards basic flags to npm", async () => {
     version: "1.0.0",
     main: "dist/index.cjs",
     type: "module",
-    private: true
+    scripts: {prepublishOnly: "exit 1"}
   }));
 
   // Test that --dry-run flag is passed to npm publish
@@ -110,7 +110,7 @@ test("publish command forwards multiple flags correctly", async () => {
     version: "1.0.0",
     main: "dist/index.cjs",
     type: "module",
-    private: true
+    scripts: {prepublishOnly: "exit 1"}
   }));
 
   const proc = spawn("bun", [
@@ -146,7 +146,7 @@ test("publish handles conflicting access flags (user overrides libuild)", async 
     version: "1.0.0",
     main: "dist/index.cjs",
     type: "module",
-    private: true
+    scripts: {prepublishOnly: "exit 1"}
   }));
 
   // Test that user's --access restricted overrides our automatic --access public
@@ -184,7 +184,7 @@ test("publish handles unknown npm flags gracefully", async () => {
     version: "1.0.0",
     main: "dist/index.cjs",
     type: "module",
-    private: true
+    scripts: {prepublishOnly: "exit 1"}
   }));
 
   // Test with unknown npm flag
@@ -222,7 +222,7 @@ test("publish handles complex flag combinations", async () => {
     version: "1.0.0",
     main: "dist/index.cjs",
     type: "module",
-    private: true
+    scripts: {prepublishOnly: "exit 1"}
   }));
 
   // Test libuild flags mixed with npm flags and complex ordering
@@ -308,7 +308,7 @@ test("stage refuses with a clear error when npm is too old (or explains staging)
   await FS.mkdir(Path.join(testDir, "src"), {recursive: true});
   await FS.writeFile(Path.join(testDir, "src", "index.ts"), 'export const x = 1;');
   await FS.writeFile(Path.join(testDir, "package.json"), JSON.stringify({
-    name: "stage-version-test", version: "1.0.0", type: "module", private: true,
+    name: "stage-version-test", version: "1.0.0", type: "module", scripts: {prepublishOnly: "exit 1"},
   }));
 
   const proc = spawn("bun", ["run", Path.join(process.cwd(), "src/cli.ts"), "stage", "--dry-run"], {
@@ -336,7 +336,7 @@ test("stage is dispatched with the same whitelist parser as publish", async () =
   await FS.mkdir(Path.join(testDir, "src"), {recursive: true});
   await FS.writeFile(Path.join(testDir, "src", "index.ts"), 'export const x = 1;');
   await FS.writeFile(Path.join(testDir, "package.json"), JSON.stringify({
-    name: "stage-whitelist-test", version: "1.0.0", type: "module", private: true,
+    name: "stage-whitelist-test", version: "1.0.0", type: "module", scripts: {prepublishOnly: "exit 1"},
   }));
 
   // An unsafe flag must be dropped with a warning by the shared whitelist -
@@ -374,7 +374,7 @@ test("publish reaches npm when the CLI runs under node", async () => {
     name: "publish-under-node",
     version: "1.0.0",
     type: "module",
-    private: true,
+    scripts: {prepublishOnly: "exit 1"},
   }));
 
   const proc = spawn("node", [cli, "publish", "--dry-run"], {cwd: testDir, stdio: "pipe"});
@@ -389,9 +389,9 @@ test("publish reaches npm when the CLI runs under node", async () => {
   await removeTempDir(testDir);
 }, 60000);
 
-test("a private root publishes its built package", async () => {
-  // "private" guards the project root; dist/package.json does not carry it,
-  // or npm would refuse the real publish (EPRIVATE - its dry run does not check).
+test("publish refuses a private package before npm does, even on a dry run", async () => {
+  // npm's dry run does not check "private"; only the real publish does,
+  // with EPRIVATE. libuild says so up front.
   const testDir = await createTempDir("publish-private");
   await FS.mkdir(Path.join(testDir, "src"), {recursive: true});
   await FS.writeFile(Path.join(testDir, "src", "index.ts"), 'export const test = "value";');
@@ -408,12 +408,9 @@ test("a private root publishes its built package", async () => {
   proc.stderr?.on("data", (data) => output += data.toString());
   const exitCode = await new Promise<number>((resolve) => proc.on("close", (code) => resolve(code ?? 0)));
 
-  expect(exitCode).toBe(0);
-  expect(output).toContain("npm notice");
-  const root = await readJSON(Path.join(testDir, "package.json"));
-  const dist = await readJSON(Path.join(testDir, "dist", "package.json"));
-  expect(root.private).toBe(true);
-  expect(dist.private).toBeUndefined();
+  expect(exitCode).not.toBe(0);
+  expect(output).toContain('marked "private": true');
+  expect(output).not.toContain("npm notice"); // npm never ran
 
   await removeTempDir(testDir);
 }, 60000);

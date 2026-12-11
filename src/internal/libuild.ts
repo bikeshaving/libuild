@@ -1031,9 +1031,7 @@ async function cleanPackageJSON(pkg: PackageJSON, mainEntry: string | undefined,
     "files",
     "sideEffects",
     "browserslist",
-    // Not "private": in the root package.json it keeps the project itself
-    // off npm, and npm enforces that with no flag around it. The built
-    // package is what libuild publish and stage are run to publish.
+    "private",
   ];
 
   const pathFields = ["files", "types", "scripts"];
@@ -2063,6 +2061,17 @@ async function releaseToNpm(
 
   // Read the package.json to check if it's a scoped package
   const distPkg = JSON.parse(await FS.readFile(distPkgPath, "utf-8")) as PackageJSON;
+
+  // "private" is copied into dist/package.json, so a package never meant
+  // for npm stays off it. npm refuses one with EPRIVATE - but only on a real
+  // publish: a dry run passes. Say so here, the same with or without
+  // --dry-run, rather than let CI find out at the end.
+  if (distPkg.private) {
+    throw new Error(
+      `${distPkg.name} is marked "private": true in package.json, which is copied into dist/package.json, so npm will refuse to ${mode} it.\n` +
+      `To publish it, remove "private" from package.json. The prepublishOnly script that 'libuild build --save' adds keeps the project root itself from being published.`
+    );
+  }
 
   // Run npm in the dist directory. Staging is npm's own subcommand
   // (`npm stage publish`), taking the same flags publish does.

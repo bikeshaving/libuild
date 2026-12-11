@@ -84,8 +84,8 @@ test("multi-entry library build", async () => {
 
   // Verify scripts are not copied to dist (they won't work anyway)
   expect(distPkg.scripts).toBeUndefined();
-  // "private" guards the root; the built package does not carry it
-  expect(distPkg.private).toBeUndefined();
+  // Private field is copied over too
+  expect(distPkg.private).toBe(true);
 
   // Cleanup
   await removeTempDir(testDir);

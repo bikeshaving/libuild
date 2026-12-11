@@ -5,7 +5,7 @@ All notable changes to this project will be documented in this file.
 ## Unreleased
 
 ### Changed
-- **`"private"` is no longer copied into `dist/package.json`.** In the root it keeps the project itself off npm, which npm enforces with no flag around it. Copied into the built package, it made npm refuse the real publish with EPRIVATE (its dry run does not check), so a package with the recommended root guard could not be released. The root keeps `"private": true`; `libuild publish` and `stage` publish `dist/`. A package that should never be published at all no longer gets that from the copied field.
+- **`publish` and `stage` refuse a package marked `"private": true`.** The field is copied into `dist/package.json`, so npm refuses the real publish with EPRIVATE; its dry run does not check, so the failure only showed up at the end of a release. libuild now stops before npm runs, with or without `--dry-run`, and says to remove `"private"` and rely on the `prepublishOnly` guard that `--save` adds. The README no longer says `publish` warns when the root is not private.
 
 ### Fixed
 - **The first-publish `npm trust` hint names the workflow that runs `libuild stage`.** It always said `--file release.yml`; the trust must name the workflow that stages, which is often `publish.yml`. With exactly one such workflow in `.github/workflows` it is named; otherwise the hint prints a placeholder and says what goes there.
