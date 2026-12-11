@@ -7,8 +7,15 @@ All notable changes to this project will be documented in this file.
 ### Changed
 - **`publish` and `stage` refuse a package marked `"private": true`.** The field is copied into `dist/package.json`, so npm refuses the real publish with EPRIVATE; its dry run does not check, so the failure only showed up at the end of a release. libuild now stops before npm runs, with or without `--dry-run`, and says to remove `"private"` and rely on the `prepublishOnly` guard that `--save` adds. The README no longer says `publish` warns when the root is not private.
 
+### Added
+- **`libuild compile` builds Bun's bytecode into each binary.** The program is compiled to bytecode ahead of time (`bun build --compile --bytecode --format=esm`), so the binary starts 2-3x faster for about 10% more size: riposte's `--version` went from 120 ms to 52 ms, dim's from 232 ms to 88 ms. ESM because Bun's bytecode otherwise means CommonJS, which has no top-level await. `--no-bytecode` leaves it out.
+- **A Bun bin runs under node when the package declares `engines.node`.** The launcher in `dist/bin/` runs Bun with the shebang's flags when Bun is installed, as before; without Bun it now runs node, without those flags, if the package's `engines` names node. With neither, or without `engines.node`, it says what it needs.
+
 ### Fixed
 - **The first-publish `npm trust` hint names the workflow that runs `libuild stage`.** It always said `--file release.yml`; the trust must name the workflow that stages, which is often `publish.yml`. With exactly one such workflow in `.github/workflows` it is named; otherwise the hint prints a placeholder and says what goes there.
+
+### Internal
+- **CI checks the bytecode is used on every system.** A large generated program is compiled with and without bytecode for all five targets, and each system's runner fails unless the bytecode binary starts at least twice as fast.
 
 ## [0.2.36] - 2026-12-08
 

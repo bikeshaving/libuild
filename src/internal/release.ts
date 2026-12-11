@@ -247,7 +247,18 @@ function manifestText(files: EmbeddedFile[]): string {
   return files.map((file) => `${file.sha256}  ${file.size}  ${file.path}${file.dependency ? "  (from a dependency)" : ""}\n`).join("");
 }
 
-export async function compile(cwd: string, targetArgs: string[] = [], all = false): Promise<void> {
+export interface CompileOptions {
+  /**
+   * Compile the program to Bun's bytecode ahead of time (default true): it
+   * starts 2-3x faster for about 10% more size. Bytecode means CommonJS to
+   * Bun unless told otherwise, and CommonJS has no top-level await, so the
+   * format is ESM.
+   */
+  bytecode?: boolean;
+}
+
+export async function compile(cwd: string, targetArgs: string[] = [], all = false, options: CompileOptions = {}): Promise<void> {
+  const bytecode = options.bytecode ?? true;
   const pkg = await readManifest(cwd);
   const targets = [...new Set(all ? ALL_TARGETS : targetArgs.length > 0 ? targetArgs.map(normalizeTarget) : [hostTarget()])];
 
@@ -317,6 +328,7 @@ export async function compile(cwd: string, targetArgs: string[] = [], all = fals
       await FS.mkdir(outDir, {recursive: true});
       const outFile = Path.join(outDir, bin.name);
       const args = ["build", "--compile", `--target=bun-${target}`, bin.source, `--outfile=${outFile}`];
+      if (bytecode) args.push("--bytecode", "--format=esm");
       if (bin.flags.length > 0) args.push(`--compile-exec-argv=${bin.flags.join(" ")}`);
       const compiled = await run("bun", args, cwd, true);
       if (compiled.code !== 0) {

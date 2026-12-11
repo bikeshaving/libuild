@@ -1,0 +1,12 @@
+{
+  "name": "bccheck",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "bin": {
+    "bccheck": "bin/bccheck.ts"
+  },
+  "exports": {
+    "./package.json": "./package.json"
+  }
+}

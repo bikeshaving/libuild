@@ -163,8 +163,9 @@ program
   .description("Compile each bin whose shebang names Bun into a standalone binary (build/<target>/)")
   .argument("[targets...]", "Targets such as darwin-arm64 or linux-x64 (default: this machine)")
   .option("--all", "Compile for darwin and linux, arm64 and x64")
-  .action((targets: string[], options: { all?: boolean }) =>
-    reported(() => compile(process.cwd(), targets ?? [], options.all || false))());
+  .option("--no-bytecode", "Leave out the ahead-of-time bytecode (smaller, slower to start)")
+  .action((targets: string[], options: { all?: boolean; bytecode?: boolean }) =>
+    reported(() => compile(process.cwd(), targets ?? [], options.all || false, {bytecode: options.bytecode !== false}))());
 
 program
   .command("archive")

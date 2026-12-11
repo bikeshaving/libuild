@@ -27,16 +27,21 @@ function generateRuntimeBanner(pkg: PackageJSON): string {
   }
 }
 
-// A bin whose source shebang names Bun runs under Bun or not at all: its
-// flags (--smol) mean nothing to node, and code written for Bun fails there
-// with an import error nobody can act on. Without Bun it says what it needs.
-function generateBunBanner(name: string, flags: string[]): string {
+// A bin whose source shebang names Bun runs under Bun. Without Bun, it runs
+// under node only when the package says node works (engines.node): code
+// written for Bun otherwise fails there with an import error nobody can act
+// on. Its flags (--smol) are Bun's and are not passed to node. With neither,
+// it says what it needs.
+function generateBunBanner(name: string, flags: string[], nodeFallback = false): string {
   const run = ["exec", "bun", ...flags, '"$0"', '"$@"'].join(" ");
+  if (nodeFallback) {
+    return `':' //; command -v bun >/dev/null 2>&1 && ${run}; command -v node >/dev/null 2>&1 && exec node "$0" "$@"; echo "${name} needs Bun (https://bun.sh) or Node.js to run" >&2; exit 1`;
+  }
   return `':' //; command -v bun >/dev/null 2>&1 || { echo "${name} needs Bun to run: https://bun.sh" >&2; exit 1; }; ${run}`;
 }
 
 // Handle shebang replacement and banner injection for JavaScript executables
-async function processJavaScriptExecutable(filePath: string, runtimeBanner: string): Promise<void> {
+async function processJavaScriptExecutable(filePath: string, runtimeBanner: string, nodeFallback = false): Promise<void> {
   try {
     const contents = await FS.readFile(filePath, 'utf8');
     const lines = contents.split('\n');
@@ -61,7 +66,7 @@ async function processJavaScriptExecutable(filePath: string, runtimeBanner: stri
           throw new Error(`the shebang's "${unsafe}" is not a flag libuild will copy into the launcher`);
         }
         const name = Path.basename(filePath, Path.extname(filePath)).replace(/[^A-Za-z0-9._-]/g, "");
-        runtimeBanner = generateBunBanner(name, bunFlags);
+        runtimeBanner = generateBunBanner(name, bunFlags, nodeFallback);
       }
 
       // Replace any shebang with shell, which picks the runtime
@@ -914,7 +919,7 @@ async function makeFilesExecutable(pkg: PackageJSON, cwd: string, allBinEntries:
   // bin/ directory files are already processed during the build
   for (const filePath of filesToProcessForDualRuntime) {
     if (await fileExists(filePath) && !binDirFiles.has(filePath)) {
-      await processJavaScriptExecutable(filePath, runtimeBanner);
+      await processJavaScriptExecutable(filePath, runtimeBanner, pkg.engines?.node !== undefined);
     }
   }
 
@@ -1499,7 +1504,7 @@ export async function build(cwd: string, save: boolean = false): Promise<{distPk
         const runtimeBanner = generateRuntimeBanner(pkg);
         for (const binEntryName of binEntryNames) {
           const outputPath = Path.join(distBinDir, `${binEntryName}.js`);
-          await processJavaScriptExecutable(outputPath, runtimeBanner);
+          await processJavaScriptExecutable(outputPath, runtimeBanner, pkg.engines?.node !== undefined);
         }
       }
     }

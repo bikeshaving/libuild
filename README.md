@@ -276,7 +276,8 @@ Builds and publishes to npm:
 
 ### `libuild compile [target...]`
 Compiles each bin into a standalone binary with `bun build --compile`:
-- A bin is compiled when its source starts with a Bun shebang (`#!/usr/bin/env bun`). Flags on that line (`#!/usr/bin/env -S bun --smol`) are compiled in, and the bin built for npm runs Bun with the same flags; without Bun installed it says so instead of failing in node.
+- A bin is compiled when its source starts with a Bun shebang (`#!/usr/bin/env bun`). Flags on that line (`#!/usr/bin/env -S bun --smol`) are compiled in, and the bin built for npm runs Bun with the same flags. Without Bun installed it says so instead of failing in node, unless the package declares `engines.node`: then it runs under node, without Bun's flags.
+- Each binary carries Bun's bytecode for the program, compiled ahead of time, so it starts 2-3x faster for about 10% more size. `--no-bytecode` leaves it out.
 - With no target, compiles for this machine. `--all` compiles for darwin and linux on arm64 and x64; or name targets (`linux-x64`, `darwin-arm64`, `linux-x64-musl`).
 - Output is `build/<target>/<name>`, outside `dist/`, which is what npm gets. Compiled from the bin's source, so dependencies are inside the binary.
 - Files brought in with `{type: "file"}` are embedded, and so are the contents of JSON and text imports. Before compiling, libuild reads Bun's own report of the bundle and refuses any such file that is not inside the package of the module importing it (or the package its import names), or that is a dotfile - a dependency cannot have `../../.env` compiled into your binary. What is embedded is printed, and written to `build/<target>/<name>.files.txt`.

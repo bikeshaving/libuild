@@ -82,6 +82,28 @@ jobs:
           cp build/lbcheck.rb "$(brew --repository libuild-ci/audit)/Formula/lbcheck.rb"
           brew audit --strict --formula libuild-ci/audit/lbcheck
 
+      # The same program compiled with and without Bun's bytecode, for each
+      # run-binary job to time: bytecode that is carried but not used on a
+      # system would run, just no faster.
+      - name: compile the bytecode check, with and without bytecode
+        working-directory: test/fixtures/bytecode-app
+        run: |
+          bun generate.ts
+          bun ../../../src/cli.ts compile darwin-arm64 darwin-x64 linux-arm64 linux-x64 windows-x64
+          mv build bytecode
+          bun ../../../src/cli.ts compile --no-bytecode darwin-arm64 darwin-x64 linux-arm64 linux-x64 windows-x64
+          mv build plain
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: bytecode-app
+          retention-days: 1
+          path: |
+            test/fixtures/bytecode-app/startup.mjs
+            test/fixtures/bytecode-app/bytecode/*/bccheck*
+            test/fixtures/bytecode-app/plain/*/bccheck*
+            !test/fixtures/bytecode-app/**/*.files.txt
+
       - uses: actions/upload-artifact@v4
         with:
           name: release-app
@@ -131,6 +153,19 @@ jobs:
           said="$(./run/lbcheck | tr -d '\r')"
           echo "said: $said"
           test "$said" = "hello from ${{ matrix.says }} --smol"
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: bytecode-app
+          path: bytecode-app
+
+      # node is on every runner; Bun is not, and is not needed.
+      - name: The bytecode is used here, not just carried
+        working-directory: bytecode-app
+        run: |
+          exe=bccheck; case "${{ matrix.target }}" in windows-*) exe=bccheck.exe;; esac
+          chmod +x "bytecode/${{ matrix.target }}/$exe" "plain/${{ matrix.target }}/$exe"
+          node startup.mjs "bytecode/${{ matrix.target }}/$exe" "plain/${{ matrix.target }}/$exe"
 
       # Everything brew does with the formula but the download from GitHub:
       # the URLs are pointed at the archives here, and a version is given

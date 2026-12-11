@@ -139,6 +139,77 @@ test("a bin whose shebang names Bun gets a launcher that runs Bun with its flags
   await removeTempDir(testDir);
 }, 60000);
 
+test("a Bun bin falls back to node, without Bun's flags, when the package declares engines.node", async () => {
+  const testDir = await createTempDir("bun-launcher-node");
+  await writeProject(testDir, {bin: {tool: "bin/tool.ts"}, engines: {node: ">=22"}}, {
+    "data/greeting.txt": "hello\n",
+    "bin/tool.ts": TOOL,
+    "src/index.ts": "export const value = 1;\n",
+  });
+
+  expect((await quietly(() => build(testDir, false))).error).toBeUndefined();
+  const tool = Path.join(testDir, "dist", "bin", "tool.js");
+  const banner = (await FS.readFile(tool, "utf-8")).split("\n")[1];
+  expect(banner).toContain('exec bun --smol "$0" "$@"');
+  expect(banner).toContain('exec node "$0" "$@"');
+  expect(banner).not.toContain("node --smol");
+
+  if (process.platform !== "win32") {
+    // Bun on PATH: Bun, with the flag.
+    expect(spawnSync(tool, [], {encoding: "utf-8"}).stdout.trim()).toBe("hello --smol");
+
+    // Only node on PATH: node, with no flags.
+    const node = spawnSync("/bin/sh", ["-c", "command -v node"], {encoding: "utf-8"}).stdout.trim();
+    if (node) {
+      const onlyNode = Path.join(testDir, "only-node");
+      await FS.mkdir(onlyNode);
+      await FS.symlink(node, Path.join(onlyNode, "node"));
+      const ran = spawnSync("/bin/sh", [tool], {encoding: "utf-8", env: {PATH: onlyNode}});
+      expect(ran.stderr).toBe("");
+      expect(ran.stdout.trim()).toBe("hello");
+    }
+
+    // Neither: a sentence naming both, and a failing exit.
+    const neither = spawnSync("/bin/sh", [tool], {encoding: "utf-8", env: {PATH: "/nonexistent"}});
+    expect(neither.status).toBe(1);
+    expect(neither.stderr).toContain("tool needs Bun (https://bun.sh) or Node.js to run");
+  }
+
+  await removeTempDir(testDir);
+}, 60000);
+
+test("compile carries bytecode by default, which needs ESM for top-level await", async () => {
+  const testDir = await createTempDir("compile-bytecode");
+  await writeProject(testDir, {bin: {tool: "bin/tool.ts"}}, {
+    // Bun's bytecode means CommonJS unless told otherwise, and CommonJS
+    // rejects top-level await.
+    // Enough code that its bytecode does not fit in the binary's padding.
+    "bin/tool.ts": [
+      "#!/usr/bin/env bun",
+      ...Array.from({length: 2000}, (_, i) => `export function f${i}(x: number) { let s = 0; for (let j = 0; j < x; j++) s += j * ${i}; return s; }`),
+      'const value = await Promise.resolve("awaited");',
+      "console.log(value);",
+      "",
+    ].join("\n"),
+  });
+  const target = hostTarget();
+  const exe = process.platform === "win32" ? "tool.exe" : "tool";
+  const binary = Path.join(testDir, "build", target, exe);
+
+  expect((await quietly(() => compile(testDir))).error).toBeUndefined();
+  expect(spawnSync(binary, [], {encoding: "utf-8"}).stdout.trim()).toBe("awaited");
+  const withBytecode = (await FS.stat(binary)).size;
+
+  expect((await quietly(() => compile(testDir, [], false, {bytecode: false}))).error).toBeUndefined();
+  expect(spawnSync(binary, [], {encoding: "utf-8"}).stdout.trim()).toBe("awaited");
+  const without = (await FS.stat(binary)).size;
+
+  // The bytecode is in the binary as well as the source.
+  expect(withBytecode).toBeGreaterThan(without);
+
+  await removeTempDir(testDir);
+}, 180000);
+
 test("compile, archive and formula: a binary that runs alone, packed, with a formula for it", async () => {
   const testDir = await createTempDir("compile");
   await writeProject(testDir, {
