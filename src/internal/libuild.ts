@@ -1810,8 +1810,10 @@ export async function build(cwd: string, save: boolean = false): Promise<{distPk
 
     // Update main/module/types to point to dist (flat layout). Bin-only
     // packages have no main entry - interpolating one that isn't there wrote
-    // a `./dist/undefined.js` into the manifest, pointing at nothing.
-    if (mainEntry) {
+    // a `./dist/undefined.js` into the manifest, pointing at nothing. A
+    // package running from source keeps these as written, like its exports:
+    // a checkout has no dist/ for them to point at.
+    if (mainEntry && !runsFromSource) {
       if (options.formats.cjs) {
         rootPkg.main = `./dist/${mainEntry}.cjs`;
       }
@@ -1885,8 +1887,10 @@ export async function build(cwd: string, save: boolean = false): Promise<{distPk
     }
     rootPkg.exports = runsFromSource && typeof authorExports === "string" ? authorExports : rootExports;
 
-    // Generate bin entries from discovered bin files
-    if (allBinEntries.length > 0) {
+    // Generate bin entries from discovered bin files. Not for a package
+    // running from source: `bun link` in a checkout installs whatever bin
+    // names, and a checkout has no dist/bin/ until it is built.
+    if (allBinEntries.length > 0 && !runsFromSource) {
       const generatedBin: any = {};
       for (const binEntryInfo of allBinEntries) {
         // Flat layout: both src/bin/ and top-level bin/ entries output to dist/bin/
@@ -1918,7 +1922,7 @@ export async function build(cwd: string, save: boolean = false): Promise<{distPk
     // transformBinPaths flattens any src/-shaped path (author "src/cli.js" or
     // previously saved "./dist/src/cli.js") to its flat dist location first -
     // the nested path no longer exists in the flat layout.
-    if (rootPkg.bin) {
+    if (rootPkg.bin && !runsFromSource) {
       if (typeof rootPkg.bin === "string") {
         const distPath = "./" + Path.posix.join("dist", transformBinPaths(rootPkg.bin));
         const fullPath = Path.join(cwd, distPath);

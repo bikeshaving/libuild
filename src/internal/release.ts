@@ -255,10 +255,18 @@ export interface CompileOptions {
    * format is ESM.
    */
   bytecode?: boolean;
+  /**
+   * Let the binary load .env and bunfig.toml from the directory it is run in
+   * (default false). Bun does by default, so a binary run inside a cloned
+   * repository would take that repository's environment and run the
+   * preload scripts its bunfig.toml names.
+   */
+  autoload?: boolean;
 }
 
 export async function compile(cwd: string, targetArgs: string[] = [], all = false, options: CompileOptions = {}): Promise<void> {
   const bytecode = options.bytecode ?? true;
+  const autoload = options.autoload ?? false;
   const pkg = await readManifest(cwd);
   const targets = [...new Set(all ? ALL_TARGETS : targetArgs.length > 0 ? targetArgs.map(normalizeTarget) : [hostTarget()])];
 
@@ -329,6 +337,7 @@ export async function compile(cwd: string, targetArgs: string[] = [], all = fals
       const outFile = Path.join(outDir, bin.name);
       const args = ["build", "--compile", `--target=bun-${target}`, bin.source, `--outfile=${outFile}`];
       if (bytecode) args.push("--bytecode", "--format=esm");
+      if (!autoload) args.push("--no-compile-autoload-dotenv", "--no-compile-autoload-bunfig");
       if (bin.flags.length > 0) args.push(`--compile-exec-argv=${bin.flags.join(" ")}`);
       const compiled = await run("bun", args, cwd, true);
       if (compiled.code !== 0) {

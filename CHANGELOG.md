@@ -5,6 +5,7 @@ All notable changes to this project will be documented in this file.
 ## Unreleased
 
 ### Changed
+- **A compiled binary no longer loads `.env` or `bunfig.toml` from the directory it runs in.** Bun's binaries do by default: run inside a cloned repository, a binary took that repository's environment and ran the preload scripts its `bunfig.toml` named. `libuild compile` now passes `--no-compile-autoload-dotenv --no-compile-autoload-bunfig`; `--autoload` turns them back on.
 - **`publish` and `stage` refuse a package marked `"private": true`.** The field is copied into `dist/package.json`, so npm refuses the real publish with EPRIVATE; its dry run does not check, so the failure only showed up at the end of a release. libuild now stops before npm runs, with or without `--dry-run`, and says to remove `"private"` and rely on the `prepublishOnly` guard that `--save` adds. The README no longer says `publish` warns when the root is not private.
 
 ### Added
@@ -13,6 +14,7 @@ All notable changes to this project will be documented in this file.
 
 ### Fixed
 - **The first-publish `npm trust` hint names the workflow that runs `libuild stage`.** It always said `--file release.yml`; the trust must name the workflow that stages, which is often `publish.yml`. With exactly one such workflow in `.github/workflows` it is named; otherwise the hint prints a placeholder and says what goes there.
+- **`--save` leaves `bin`, `main` and `module` as written when the exports name source files.** It kept such exports, and `types`, so a checkout runs without a build, but still rewrote `bin` to `./dist/bin/<name>.js` and added `module: ./dist/index.js`, which a checkout does not have; `bun link` then installed a bin pointing at nothing. Found by dim publishing by hand.
 
 ### Internal
 - **CI checks the bytecode is used on every system.** A large generated program is compiled with and without bytecode for all five targets, and each system's runner fails unless the bytecode binary starts at least twice as fast.

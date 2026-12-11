@@ -164,8 +164,9 @@ program
   .argument("[targets...]", "Targets such as darwin-arm64 or linux-x64 (default: this machine)")
   .option("--all", "Compile for darwin and linux, arm64 and x64")
   .option("--no-bytecode", "Leave out the ahead-of-time bytecode (smaller, slower to start)")
-  .action((targets: string[], options: { all?: boolean; bytecode?: boolean }) =>
-    reported(() => compile(process.cwd(), targets ?? [], options.all || false, {bytecode: options.bytecode !== false}))());
+  .option("--autoload", "Let the binary load .env and bunfig.toml from the directory it runs in")
+  .action((targets: string[], options: { all?: boolean; bytecode?: boolean; autoload?: boolean }) =>
+    reported(() => compile(process.cwd(), targets ?? [], options.all || false, {bytecode: options.bytecode !== false, autoload: options.autoload === true}))());
 
 program
   .command("archive")

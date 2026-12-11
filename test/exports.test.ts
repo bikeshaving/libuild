@@ -726,6 +726,45 @@ test("--save keeps a '.' export that names the source file", async () => {
   await removeTempDir(testDir);
 }, 60000);  // builds a fixture - beyond bun's 5s default under load
 
+test("--save leaves bin, main and module as written when the exports name source files", async () => {
+  // dim runs from source (`bun link`, `bun bin/dim.ts`); a hand publish
+  // rewrote its bin to dist/bin/dim.js and added module: ./dist/index.js,
+  // neither of which a checkout has.
+  const testDir = await createTempDir("source-export-save-bin");
+  await FS.mkdir(Path.join(testDir, "src"), {recursive: true});
+  await FS.mkdir(Path.join(testDir, "bin"), {recursive: true});
+  await FS.writeFile(Path.join(testDir, "src", "index.ts"), "export const index = 1;");
+  await FS.writeFile(Path.join(testDir, "bin", "tool.ts"), '#!/usr/bin/env bun\nimport {index} from "../src/index.ts";\nconsole.log(index);\n');
+  const written = {
+    name: "source-export-save-bin",
+    version: "0.1.0",
+    type: "module",
+    private: true,
+    bin: {tool: "bin/tool.ts"},
+    exports: {
+      ".": "./src/index.ts",
+      "./package.json": "./package.json"
+    }
+  };
+  await FS.writeFile(Path.join(testDir, "package.json"), JSON.stringify(written, null, 2));
+
+  await build(testDir, true);
+
+  const rootPkg = await readJSON(Path.join(testDir, "package.json"));
+  expect(rootPkg.bin).toEqual({tool: "bin/tool.ts"});
+  expect(rootPkg.module).toBeUndefined();
+  expect(rootPkg.main).toBeUndefined();
+  expect(rootPkg.types).toBeUndefined();
+  expect(rootPkg.exports).toEqual(written.exports);
+
+  // The published package still gets its built bin and modules.
+  const distPkg = await readJSON(Path.join(testDir, "dist", "package.json"));
+  expect(distPkg.bin.tool).toBe("bin/tool.js");
+  expect(distPkg.exports["."].import).toBe("./index.js");
+
+  await removeTempDir(testDir);
+}, 60000);
+
 test("a string exports field builds as the '.' export", async () => {
   const testDir = await createTempDir("string-exports");
   await FS.mkdir(Path.join(testDir, "src"), {recursive: true});

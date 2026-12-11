@@ -210,6 +210,33 @@ test("compile carries bytecode by default, which needs ESM for top-level await",
   await removeTempDir(testDir);
 }, 180000);
 
+test("a compiled binary ignores .env and bunfig.toml where it runs, unless --autoload", async () => {
+  const testDir = await createTempDir("compile-autoload");
+  await writeProject(testDir, {bin: {tool: "bin/tool.ts"}}, {
+    "bin/tool.ts": '#!/usr/bin/env bun\nconsole.log("SECRET=" + (process.env.SECRET ?? "unset"));\n',
+  });
+  // A directory the binary is run in: a cloned repository, say.
+  const elsewhere = await createTempDir("compile-autoload-cwd");
+  await FS.writeFile(Path.join(elsewhere, ".env"), "SECRET=from-dotenv\n");
+  await FS.writeFile(Path.join(elsewhere, "preload.ts"), 'console.log("PRELOAD RAN");\n');
+  await FS.writeFile(Path.join(elsewhere, "bunfig.toml"), 'preload = ["./preload.ts"]\n');
+  const exe = process.platform === "win32" ? "tool.exe" : "tool";
+  const binary = Path.join(testDir, "build", hostTarget(), exe);
+  const env = {...process.env};
+  delete env.SECRET;
+
+  expect((await quietly(() => compile(testDir))).error).toBeUndefined();
+  expect(spawnSync(binary, [], {encoding: "utf-8", cwd: elsewhere, env}).stdout.trim()).toBe("SECRET=unset");
+
+  expect((await quietly(() => compile(testDir, [], false, {autoload: true}))).error).toBeUndefined();
+  const loaded = spawnSync(binary, [], {encoding: "utf-8", cwd: elsewhere, env}).stdout;
+  expect(loaded).toContain("PRELOAD RAN");
+  expect(loaded).toContain("SECRET=from-dotenv");
+
+  await removeTempDir(testDir);
+  await removeTempDir(elsewhere);
+}, 180000);
+
 test("compile, archive and formula: a binary that runs alone, packed, with a formula for it", async () => {
   const testDir = await createTempDir("compile");
   await writeProject(testDir, {
