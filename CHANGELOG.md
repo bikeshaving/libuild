@@ -2,7 +2,7 @@
 
 All notable changes to this project will be documented in this file.
 
-## Unreleased
+## [0.2.37] - 2026-12-11
 
 ### Changed
 - **A compiled binary no longer loads `.env` or `bunfig.toml` from the directory it runs in.** Bun's binaries do by default: run inside a cloned repository, a binary took that repository's environment and ran the preload scripts its `bunfig.toml` named. `libuild compile` now passes `--no-compile-autoload-dotenv --no-compile-autoload-bunfig`; `--autoload` turns them back on.
