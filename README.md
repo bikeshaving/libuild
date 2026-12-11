@@ -269,7 +269,8 @@ Builds and updates root package.json for npm link:
 ### `libuild publish`
 Builds and publishes to npm:
 - Runs full build with --save
-- Warns if root package.json is not private
+- Warns if root package.json is not private (or has no prepublishOnly guard)
+- `"private": true` stays in the root package.json, keeping the project itself off npm; it is not copied into `dist/package.json`, which is what gets published
 - Publishes from dist directory with clean package.json
 - A version with a suffix (`1.0.0-rc.1`) goes out under npm's `next` tag, not `latest`, unless you pass `--tag`
 

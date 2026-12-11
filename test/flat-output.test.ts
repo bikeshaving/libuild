@@ -133,12 +133,6 @@ test("flat layout: npm pack ships root modules, no src/ paths", async () => {
 
   const distDir = Path.join(testDir, "dist");
 
-  // multi-entry fixture has private: true; npm pack --dry-run still refuses,
-  // so drop it for the pack check (publish protection is tested elsewhere)
-  const distPkg = await readJSON(Path.join(distDir, "package.json"));
-  delete distPkg.private;
-  await FS.writeFile(Path.join(distDir, "package.json"), JSON.stringify(distPkg, null, 2));
-
   const proc = spawn("npm", ["pack", "--dry-run", "--json"], {cwd: distDir, stdio: ["ignore", "pipe", "pipe"], shell: process.platform === "win32"});
   let out = "";
   let errOut = "";

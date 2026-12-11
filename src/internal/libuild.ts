@@ -1031,7 +1031,9 @@ async function cleanPackageJSON(pkg: PackageJSON, mainEntry: string | undefined,
     "files",
     "sideEffects",
     "browserslist",
-    "private",
+    // Not "private": in the root package.json it keeps the project itself
+    // off npm, and npm enforces that with no flag around it. The built
+    // package is what libuild publish and stage are run to publish.
   ];
 
   const pathFields = ["files", "types", "scripts"];
@@ -2064,7 +2066,6 @@ async function releaseToNpm(
 
   // Run npm in the dist directory. Staging is npm's own subcommand
   // (`npm stage publish`), taking the same flags publish does.
-  // Note: If package has private: true, npm will reject the publish
   const publishArgs = mode === "stage" ? ["stage", "publish"] : ["publish"];
   if (distPkg.name.startsWith("@")) {
     publishArgs.push("--access", "public");
@@ -2146,9 +2147,34 @@ export async function publish(cwd: string, save: boolean = true, extraArgs: stri
 
   if (firstPublish && pkgName) {
     const repo = slug ?? "<owner>/<repo>";
+    const workflow = await stagingWorkflow(cwd);
     console.info(`\nFirst publish! To enable staged releases from CI, grant the trusted publisher BEFORE tagging:`);
-    console.info(`  npm trust github ${pkgName} --repo ${repo} --file release.yml --allow-stage-publish`);
+    console.info(`  npm trust github ${pkgName} --repo ${repo} --file ${workflow ?? "<workflow>.yml"} --allow-stage-publish`);
+    if (!workflow) {
+      console.info(`  (--file names the workflow in .github/workflows that runs 'libuild stage')`);
+    }
   }
+}
+
+/**
+ * The workflow file npm should trust: the one in .github/workflows that runs
+ * `libuild stage`. Null when there is none, or more than one.
+ */
+export async function stagingWorkflow(cwd: string): Promise<string | null> {
+  const dir = Path.join(cwd, ".github", "workflows");
+  let names: string[];
+  try {
+    names = await FS.readdir(dir);
+  } catch {
+    return null;
+  }
+  const found: string[] = [];
+  for (const name of names.sort()) {
+    if (!/\.ya?ml$/.test(name)) continue;
+    const text = await FS.readFile(Path.join(dir, name), "utf-8").catch(() => "");
+    if (/\blibuild\s+stage\b/.test(text)) found.push(name);
+  }
+  return found.length === 1 ? found[0] : null;
 }
 
 /** Minimum npm for `npm stage` (staged publishing shipped in 11.15.0). */

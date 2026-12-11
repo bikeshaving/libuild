@@ -388,3 +388,51 @@ test("publish reaches npm when the CLI runs under node", async () => {
 
   await removeTempDir(testDir);
 }, 60000);
+
+test("a private root publishes its built package", async () => {
+  // "private" guards the project root; dist/package.json does not carry it,
+  // or npm would refuse the real publish (EPRIVATE - its dry run does not check).
+  const testDir = await createTempDir("publish-private");
+  await FS.mkdir(Path.join(testDir, "src"), {recursive: true});
+  await FS.writeFile(Path.join(testDir, "src", "index.ts"), 'export const test = "value";');
+  await FS.writeFile(Path.join(testDir, "package.json"), JSON.stringify({
+    name: "publish-private",
+    version: "1.0.0",
+    type: "module",
+    private: true,
+  }));
+
+  const proc = spawn("bun", ["run", Path.join(process.cwd(), "src/cli.ts"), "publish", "--dry-run"], {cwd: testDir, stdio: "pipe"});
+  let output = "";
+  proc.stdout?.on("data", (data) => output += data.toString());
+  proc.stderr?.on("data", (data) => output += data.toString());
+  const exitCode = await new Promise<number>((resolve) => proc.on("close", (code) => resolve(code ?? 0)));
+
+  expect(exitCode).toBe(0);
+  expect(output).toContain("npm notice");
+  const root = await readJSON(Path.join(testDir, "package.json"));
+  const dist = await readJSON(Path.join(testDir, "dist", "package.json"));
+  expect(root.private).toBe(true);
+  expect(dist.private).toBeUndefined();
+
+  await removeTempDir(testDir);
+}, 60000);
+
+test("stagingWorkflow names the one workflow that runs libuild stage", async () => {
+  const {stagingWorkflow} = await import("../src/internal/libuild.ts");
+  const testDir = await createTempDir("staging-workflow");
+  const workflows = Path.join(testDir, ".github", "workflows");
+
+  expect(await stagingWorkflow(testDir)).toBeNull(); // no workflows at all
+
+  await FS.mkdir(workflows, {recursive: true});
+  await FS.writeFile(Path.join(workflows, "ci.yml"), "steps:\n  - run: bun test\n");
+  await FS.writeFile(Path.join(workflows, "publish.yml"), "steps:\n  - run: bunx libuild stage --provenance\n");
+  expect(await stagingWorkflow(testDir)).toBe("publish.yml");
+
+  // Two candidates: the hint cannot choose, so it names none.
+  await FS.writeFile(Path.join(workflows, "canary.yaml"), "steps:\n  - run: npx libuild stage --tag canary\n");
+  expect(await stagingWorkflow(testDir)).toBeNull();
+
+  await removeTempDir(testDir);
+});
