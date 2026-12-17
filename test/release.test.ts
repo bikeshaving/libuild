@@ -3,7 +3,7 @@ import * as FS from "fs/promises";
 import * as Path from "path";
 import {spawnSync} from "child_process";
 import {build, isPrerelease} from "../src/internal/libuild.ts";
-import {archive, checkEmbeddedFiles, compile, formula, formulaClassName, formulaDescription, formulaText, hostTarget, normalizeTarget, sealBunRuntime} from "../src/internal/release.ts";
+import {archive, checkEmbeddedFiles, compile, formula, formulaClassName, formulaDescription, formulaText, hostTarget, normalizeTarget, sealBunRuntime, bunHonours, BUN_CONTROL_ENV} from "../src/internal/release.ts";
 import {bunShebangFlags, unsafeFlag} from "../src/internal/shebang.ts";
 import {createTempDir, removeTempDir} from "./test-utils.ts";
 
@@ -237,15 +237,28 @@ test("a compiled binary ignores .env and bunfig.toml where it runs, unless --aut
   await removeTempDir(elsewhere);
 }, 180000);
 
-test("sealBunRuntime spells each control variable with an \"=\" in it, in place, and refuses a runtime without one", () => {
+test("sealBunRuntime spells each control variable with an \"=\" in it, in place, and names the ones it cannot find", () => {
   const runtime = Buffer.from("..BUN_BE_BUN..BUN_OPTIONS..BUN_INSPECT_CONNECT_TO..BUN_INSPECT..BUN_OPTIONS..");
-  const sealed = sealBunRuntime(runtime);
+  const {sealed, missing} = sealBunRuntime(runtime);
   expect(sealed.length).toBe(runtime.length);
   expect(sealed.toString()).toBe("..BUN_BE_BU=..BUN_OPTION=..BUN_INSPEC=_CONNECT_TO..BUN_INSPEC=..BUN_OPTION=..");
+  expect(missing).toEqual([]);
   // The caller's bytes are left alone.
   expect(runtime.toString()).toContain("BUN_BE_BUN");
-  expect(() => sealBunRuntime(Buffer.from("BUN_BE_BUN BUN_OPTIONS"))).toThrow("BUN_INSPECT");
+  expect(sealBunRuntime(Buffer.from("BUN_BE_BUN BUN_OPTIONS")).missing).toEqual(["BUN_INSPECT"]);
 });
+
+test("bunHonours sees each variable work in Bun's runtime, and none in a sealed one", async () => {
+  const testDir = await createTempDir("bun-honours");
+  const self = spawnSync("bun", ["-p", "process.execPath"], {encoding: "utf-8"}).stdout.trim();
+  const sealed = Path.join(testDir, process.platform === "win32" ? "bun-sealed.exe" : "bun-sealed");
+  await FS.writeFile(sealed, sealBunRuntime(await FS.readFile(self)).sealed, {mode: 0o755});
+  for (const name of BUN_CONTROL_ENV) {
+    expect({name, honoured: await bunHonours(name, testDir)}).toEqual({name, honoured: true});
+    expect({name, honoured: await bunHonours(name, testDir, sealed)}).toEqual({name, honoured: false});
+  }
+  await removeTempDir(testDir);
+}, 180000);
 
 test("a compiled binary ignores BUN_BE_BUN and BUN_OPTIONS, unless --allow-bun-env, and its own code is untouched", async () => {
   const testDir = await createTempDir("compile-bun-env");

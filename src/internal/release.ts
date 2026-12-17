@@ -21,6 +21,7 @@ import * as FS from "fs/promises";
 import * as OS from "os";
 import * as Path from "path";
 import {spawn} from "child_process";
+import * as Net from "net";
 import {assetRefusal} from "../plugins/assets.ts";
 import {isPrerelease, repoSlugFrom} from "./libuild.ts";
 import {bunShebangFlags, unsafeFlag} from "./shebang.ts";
@@ -286,8 +287,15 @@ export interface CompileOptions {
  */
 export const BUN_CONTROL_ENV = ["BUN_BE_BUN", "BUN_OPTIONS", "BUN_INSPECT"];
 
-export function sealBunRuntime(runtime: Uint8Array): Buffer {
+/**
+ * The runtime with each name in BUN_CONTROL_ENV sealed, and the names it
+ * does not spell at all. A name can be missing because Bun no longer reads
+ * that variable, which is fine, or because it reads it under a name built
+ * some other way, which is not: compile tells them apart with bunHonours.
+ */
+export function sealBunRuntime(runtime: Uint8Array): {sealed: Buffer; missing: string[]} {
   const sealed = Buffer.from(runtime);
+  const missing: string[] = [];
   for (const name of BUN_CONTROL_ENV) {
     const from = Buffer.from(name);
     const to = Buffer.from(`${name.slice(0, -1)}=`);
@@ -296,14 +304,91 @@ export function sealBunRuntime(runtime: Uint8Array): Buffer {
       to.copy(sealed, at);
       count++;
     }
-    if (count === 0) {
-      throw new Error(
-        `This Bun's runtime does not spell ${name} where libuild looks for it, so libuild cannot turn it off. ` +
-        `Compile with --allow-bun-env to build without that, and please report it: https://github.com/bikeshaving/libuild/issues`,
-      );
-    }
+    if (count === 0) missing.push(name);
   }
-  return sealed;
+  return {sealed, missing};
+}
+
+function freePort(): Promise<number> {
+  return new Promise((resolve, reject) => {
+    const server = Net.createServer();
+    server.once("error", reject);
+    server.listen(0, "127.0.0.1", () => {
+      const port = (server.address() as Net.AddressInfo).port;
+      server.close(() => resolve(port));
+    });
+  });
+}
+
+function connects(port: number, until: number): Promise<boolean> {
+  return new Promise((resolve) => {
+    const attempt = () => {
+      const socket = Net.connect(port, "127.0.0.1");
+      socket.once("connect", () => { socket.destroy(); resolve(true); });
+      socket.once("error", () => {
+        socket.destroy();
+        if (Date.now() > until) resolve(false);
+        else setTimeout(attempt, 100);
+      });
+    };
+    attempt();
+  });
+}
+
+function runProbe(binary: string, args: string[], env: Record<string, string>, cwd: string, timeout: number): {output: string; stop: () => void; done: Promise<void>} {
+  const child = spawn(binary, args, {cwd, env: {...process.env, ...env}, stdio: ["ignore", "pipe", "pipe"]});
+  const result = {output: "", stop: () => { child.kill("SIGKILL"); }, done: Promise.resolve()};
+  child.stdout?.on("data", (chunk) => { result.output += chunk; });
+  child.stderr?.on("data", (chunk) => { result.output += chunk; });
+  const timer = setTimeout(() => child.kill("SIGKILL"), timeout);
+  result.done = new Promise((resolve) => {
+    child.on("error", () => { clearTimeout(timer); resolve(); });
+    child.on("close", () => { clearTimeout(timer); resolve(); });
+  });
+  return result;
+}
+
+/**
+ * Whether a binary built for this machine, from `runtime` (default: Bun's
+ * own), still does what the environment variable `name` asks: whether it
+ * would run someone else's code. A name this cannot test counts as honoured.
+ */
+export async function bunHonours(name: string, cwd: string, runtime?: string): Promise<boolean> {
+  const scratch = await FS.mkdtemp(Path.join(OS.tmpdir(), "libuild-probe-"));
+  try {
+    const source = Path.join(scratch, "probe.js");
+    await FS.writeFile(source, 'console.log("probe ran");\nif (process.env.LIBUILD_PROBE_WAIT) await Bun.sleep(Number(process.env.LIBUILD_PROBE_WAIT));\n');
+    const binary = Path.join(scratch, process.platform === "win32" ? "probe.exe" : "probe");
+    const args = ["build", "--compile", source, `--outfile=${Path.join(scratch, "probe")}`, "--no-compile-autoload-dotenv", "--no-compile-autoload-bunfig"];
+    if (runtime !== undefined) args.push(`--compile-executable-path=${runtime}`);
+    const built = await run("bun", args, cwd, true);
+    if (built.code !== 0) throw new Error(`Could not build a probe to test ${name}:\n${built.output.trim()}`);
+    const marker = "LIBUILD_PROBE_ESCAPED";
+
+    if (name === "BUN_BE_BUN") {
+      const probe = runProbe(binary, ["-e", `console.log("${marker}")`], {BUN_BE_BUN: "1"}, scratch, 30000);
+      await probe.done;
+      return probe.output.includes(marker);
+    }
+    if (name === "BUN_OPTIONS") {
+      const preload = Path.join(scratch, "preload.js");
+      await FS.writeFile(preload, `console.log("${marker}");\n`);
+      const probe = runProbe(binary, [], {BUN_OPTIONS: `--preload=${preload}`}, scratch, 30000);
+      await probe.done;
+      return probe.output.includes(marker);
+    }
+    if (name === "BUN_INSPECT") {
+      const port = await freePort();
+      const probe = runProbe(binary, [], {BUN_INSPECT: `127.0.0.1:${port}`, LIBUILD_PROBE_WAIT: "4000"}, scratch, 10000);
+      const listening = await connects(port, Date.now() + 3000);
+      probe.stop();
+      await probe.done;
+      return listening;
+    }
+    return true;
+  } finally {
+    await FS.rm(scratch, {recursive: true, force: true});
+  }
 }
 
 const isFile = (path: string): Promise<boolean> => FS.stat(path).then((stat) => stat.isFile(), () => false);
@@ -380,10 +465,33 @@ export async function compile(cwd: string, targetArgs: string[] = [], all = fals
   try {
     if (sealedDir !== null) {
       const version = bunVersion.output.trim();
+      // The names this machine's Bun does not spell either, for a target's that does not.
+      let hostMissing: Set<string> | undefined;
+      const checked = new Set<string>();
       for (const target of targets) {
-        const sealed = Path.join(sealedDir, target.startsWith("windows") ? `bun-${target}.exe` : `bun-${target}`);
-        await FS.writeFile(sealed, sealBunRuntime(await FS.readFile(await bunRuntime(target, version, cwd, sealedDir))), {mode: 0o755});
-        runtimes.set(target, sealed);
+        const {sealed, missing} = sealBunRuntime(await FS.readFile(await bunRuntime(target, version, cwd, sealedDir)));
+        for (const name of missing) {
+          hostMissing ??= new Set(sealBunRuntime(await FS.readFile(await bunRuntime(hostTarget(), version, cwd, sealedDir))).missing);
+          if (!hostMissing.has(name)) {
+            // Present here but not there: what it means there cannot be tested here.
+            throw new Error(
+              `Bun ${version}'s runtime for ${target} does not spell ${name}, though this machine's does, so libuild cannot tell ` +
+              `whether a ${target} binary would honour it. Compile for ${target} on a ${target} machine, or with --allow-bun-env to leave all of them on.`,
+            );
+          }
+          if (checked.has(name)) continue;
+          checked.add(name);
+          if (await bunHonours(name, cwd)) {
+            throw new Error(
+              `Bun ${version} still honours ${name}, but its runtime does not spell it where libuild looks, so libuild cannot turn it off. ` +
+              `Compile with --allow-bun-env to leave all of them on, and please report it: https://github.com/bikeshaving/libuild/issues`,
+            );
+          }
+          console.info(`  Bun ${version} no longer honours ${name}: nothing to seal`);
+        }
+        const path = Path.join(sealedDir, target.startsWith("windows") ? `bun-${target}.exe` : `bun-${target}`);
+        await FS.writeFile(path, sealed, {mode: 0o755});
+        runtimes.set(target, path);
       }
     }
 
