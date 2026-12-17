@@ -3,7 +3,7 @@ import * as FS from "fs/promises";
 import * as Path from "path";
 import {spawnSync} from "child_process";
 import {build, isPrerelease} from "../src/internal/libuild.ts";
-import {archive, checkEmbeddedFiles, compile, formula, formulaClassName, formulaDescription, formulaText, hostTarget, normalizeTarget} from "../src/internal/release.ts";
+import {archive, checkEmbeddedFiles, compile, formula, formulaClassName, formulaDescription, formulaText, hostTarget, normalizeTarget, sealBunRuntime} from "../src/internal/release.ts";
 import {bunShebangFlags, unsafeFlag} from "../src/internal/shebang.ts";
 import {createTempDir, removeTempDir} from "./test-utils.ts";
 
@@ -235,6 +235,44 @@ test("a compiled binary ignores .env and bunfig.toml where it runs, unless --aut
 
   await removeTempDir(testDir);
   await removeTempDir(elsewhere);
+}, 180000);
+
+test("sealBunRuntime spells each control variable with an \"=\" in it, in place, and refuses a runtime without one", () => {
+  const runtime = Buffer.from("..BUN_BE_BUN..BUN_OPTIONS..BUN_INSPECT_CONNECT_TO..BUN_INSPECT..BUN_OPTIONS..");
+  const sealed = sealBunRuntime(runtime);
+  expect(sealed.length).toBe(runtime.length);
+  expect(sealed.toString()).toBe("..BUN_BE_BU=..BUN_OPTION=..BUN_INSPEC=_CONNECT_TO..BUN_INSPEC=..BUN_OPTION=..");
+  // The caller's bytes are left alone.
+  expect(runtime.toString()).toContain("BUN_BE_BUN");
+  expect(() => sealBunRuntime(Buffer.from("BUN_BE_BUN BUN_OPTIONS"))).toThrow("BUN_INSPECT");
+});
+
+test("a compiled binary ignores BUN_BE_BUN and BUN_OPTIONS, unless --allow-bun-env, and its own code is untouched", async () => {
+  const testDir = await createTempDir("compile-bun-env");
+  // The program names the variables itself: compile must not change it.
+  await writeProject(testDir, {bin: {tool: "bin/tool.ts"}}, {
+    "bin/tool.ts": '#!/usr/bin/env bun\nconsole.log("tool ran, and knows of BUN_BE_BUN and BUN_OPTIONS");\n',
+  });
+  const preload = Path.join(testDir, "preload.ts");
+  await FS.writeFile(preload, 'console.log("PRELOAD RAN");\n');
+  const binary = Path.join(testDir, "build", hostTarget(), process.platform === "win32" ? "tool.exe" : "tool");
+  const runWith = (env: Record<string, string>, args: string[] = []) =>
+    spawnSync(binary, args, {encoding: "utf-8", env: {...process.env, ...env}}).stdout;
+
+  expect((await quietly(() => compile(testDir))).error).toBeUndefined();
+  expect(runWith({})).toContain("tool ran, and knows of BUN_BE_BUN and BUN_OPTIONS");
+  const beBun = runWith({BUN_BE_BUN: "1"}, ["-e", 'console.log("RAN AS BUN")']);
+  expect(beBun).not.toContain("RAN AS BUN");
+  expect(beBun).toContain("tool ran");
+  const options = runWith({BUN_OPTIONS: `--preload=${preload}`});
+  expect(options).not.toContain("PRELOAD RAN");
+  expect(options).toContain("tool ran");
+
+  expect((await quietly(() => compile(testDir, [], false, {bunEnv: true}))).error).toBeUndefined();
+  expect(runWith({BUN_BE_BUN: "1"}, ["-e", 'console.log("RAN AS BUN")'])).toContain("RAN AS BUN");
+  expect(runWith({BUN_OPTIONS: `--preload=${preload}`})).toContain("PRELOAD RAN");
+
+  await removeTempDir(testDir);
 }, 180000);
 
 test("compile, archive and formula: a binary that runs alone, packed, with a formula for it", async () => {

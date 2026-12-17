@@ -2,6 +2,14 @@
 
 All notable changes to this project will be documented in this file.
 
+## [Unreleased]
+
+### Changed
+- **A compiled binary ignores `BUN_BE_BUN`, `BUN_OPTIONS` and `BUN_INSPECT*`.** Bun reads these before the program starts, so anyone who can set a binary's environment could make it run code of theirs: `BUN_BE_BUN=1` turns it into the bun CLI, `BUN_OPTIONS=--preload=x.js` runs a file first, and `BUN_INSPECT` attaches a debugger. A signed, notarized binary then runs that code under its signer's name, which makes it a notarized interpreter for anyone's code ([oven-sh/bun#45374](https://github.com/oven-sh/bun/issues/45374)). Bun 1.4.5 has no flag to turn them off. `libuild compile` now builds from a copy of the target's Bun runtime in which each name ends in `=`, which no environment variable's name can contain, passed to Bun with `--compile-executable-path`. Only the runtime is changed, with every name keeping its length; the program's own code is not touched, and Bun signs the binary as it does any build, for every target. If a Bun runtime does not spell all three names, compile stops. `--allow-bun-env` builds from the runtime as it is.
+
+### Internal
+- **CI checks every system's binary ignores `BUN_BE_BUN` and `BUN_OPTIONS`.** Each runner starts the release binary with `BUN_BE_BUN=1 … -e` and with a `BUN_OPTIONS` preload, and fails if either runs.
+
 ## [0.2.37] - 2026-12-11
 
 ### Changed

@@ -165,8 +165,13 @@ program
   .option("--all", "Compile for darwin and linux, arm64 and x64")
   .option("--no-bytecode", "Leave out the ahead-of-time bytecode (smaller, slower to start)")
   .option("--autoload", "Let the binary load .env and bunfig.toml from the directory it runs in")
-  .action((targets: string[], options: { all?: boolean; bytecode?: boolean; autoload?: boolean }) =>
-    reported(() => compile(process.cwd(), targets ?? [], options.all || false, {bytecode: options.bytecode !== false, autoload: options.autoload === true}))());
+  .option("--allow-bun-env", "Let whoever runs the binary use BUN_BE_BUN, BUN_OPTIONS and BUN_INSPECT, which run code of theirs in it")
+  .action((targets: string[], options: { all?: boolean; bytecode?: boolean; autoload?: boolean; allowBunEnv?: boolean }) =>
+    reported(() => compile(process.cwd(), targets ?? [], options.all || false, {
+      bytecode: options.bytecode !== false,
+      autoload: options.autoload === true,
+      bunEnv: options.allowBunEnv === true,
+    }))());
 
 program
   .command("archive")

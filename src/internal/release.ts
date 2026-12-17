@@ -262,11 +262,78 @@ export interface CompileOptions {
    * preload scripts its bunfig.toml names.
    */
   autoload?: boolean;
+  /**
+   * Let whoever starts the binary use BUN_BE_BUN, BUN_OPTIONS and BUN_INSPECT
+   * (default false). See BUN_CONTROL_ENV.
+   */
+  bunEnv?: boolean;
+}
+
+/**
+ * Whoever starts a compiled binary can make it run code of their own with
+ * these: BUN_BE_BUN=1 turns it into the bun CLI, BUN_OPTIONS can --preload a
+ * file, and BUN_INSPECT (and BUN_INSPECT_CONNECT_TO, _PRELOAD, ...) attach a
+ * debugger. Bun reads them before the program starts, so the program cannot
+ * refuse them, and a signed binary runs that code under its signer's name:
+ * a notarized binary becomes a notarized interpreter for anyone's code
+ * (oven-sh/bun#45374). Bun has no flag to turn them off.
+ *
+ * So compile builds from a copy of Bun's runtime in which each name ends in
+ * "=", which no environment variable's name can contain, and Bun signs what
+ * it builds from that copy as it signs any build. The names keep their
+ * length, so nothing else in the runtime moves, and the program's own code,
+ * which comes after the runtime, is never touched.
+ */
+export const BUN_CONTROL_ENV = ["BUN_BE_BUN", "BUN_OPTIONS", "BUN_INSPECT"];
+
+export function sealBunRuntime(runtime: Uint8Array): Buffer {
+  const sealed = Buffer.from(runtime);
+  for (const name of BUN_CONTROL_ENV) {
+    const from = Buffer.from(name);
+    const to = Buffer.from(`${name.slice(0, -1)}=`);
+    let count = 0;
+    for (let at = sealed.indexOf(from); at !== -1; at = sealed.indexOf(from, at + from.length)) {
+      to.copy(sealed, at);
+      count++;
+    }
+    if (count === 0) {
+      throw new Error(
+        `This Bun's runtime does not spell ${name} where libuild looks for it, so libuild cannot turn it off. ` +
+        `Compile with --allow-bun-env to build without that, and please report it: https://github.com/bikeshaving/libuild/issues`,
+      );
+    }
+  }
+  return sealed;
+}
+
+const isFile = (path: string): Promise<boolean> => FS.stat(path).then((stat) => stat.isFile(), () => false);
+
+/** The Bun executable that `bun build --compile --target=bun-<target>` builds from. */
+async function bunRuntime(target: string, version: string, cwd: string, scratch: string): Promise<string> {
+  if (target === hostTarget()) {
+    const self = await run("bun", ["-p", "process.execPath"], cwd, true);
+    if (self.code === 0 && await isFile(self.output.trim())) return self.output.trim();
+  }
+  // Another target's runtime is downloaded into Bun's cache the first time
+  // Bun builds for it, as bun-linux-aarch64-musl-v1.4.5 and the like.
+  const cache = (await run("bun", ["pm", "cache"], cwd, true)).output.trim();
+  const [os, arch, ...variant] = target.split("-");
+  const cached = Path.join(cache, `${["bun", os, arch === "arm64" ? "aarch64" : arch, ...variant].join("-")}-v${version}`);
+  if (!(await isFile(cached))) {
+    const probe = Path.join(scratch, "probe.js");
+    await FS.writeFile(probe, "");
+    await run("bun", ["build", "--compile", `--target=bun-${target}`, probe, `--outfile=${Path.join(scratch, "probe")}`], cwd, true);
+  }
+  if (!(await isFile(cached))) {
+    throw new Error(`Could not find Bun ${version}'s runtime for ${target} at ${cached}. Compile with --allow-bun-env to build without it.`);
+  }
+  return cached;
 }
 
 export async function compile(cwd: string, targetArgs: string[] = [], all = false, options: CompileOptions = {}): Promise<void> {
   const bytecode = options.bytecode ?? true;
   const autoload = options.autoload ?? false;
+  const bunEnv = options.bunEnv ?? false;
   const pkg = await readManifest(cwd);
   const targets = [...new Set(all ? ALL_TARGETS : targetArgs.length > 0 ? targetArgs.map(normalizeTarget) : [hostTarget()])];
 
@@ -307,48 +374,66 @@ export async function compile(cwd: string, targetArgs: string[] = [], all = fals
     console.warn(`⚠️  WARNING: ${BUILD_DIR}/ is not in .gitignore - binaries should not be committed`);
   }
 
-  for (const bin of bins) {
-    console.info(`Compiling ${bin.name} (${Path.relative(cwd, bin.source)})...`);
-
-    // First the bundle alone, for Bun's account of what went into it.
-    const scratch = await FS.mkdtemp(Path.join(OS.tmpdir(), "libuild-compile-"));
-    let embedded: EmbeddedFile[];
-    try {
-      const metaPath = Path.join(scratch, "meta.json");
-      const bundled = await run("bun", ["build", bin.source, "--target=bun", `--outdir=${Path.join(scratch, "out")}`, `--metafile=${metaPath}`], cwd, true);
-      if (bundled.code !== 0) {
-        throw new Error(`bun build failed for ${bin.name}:\n${bundled.output.trim()}`);
-      }
-      embedded = await checkEmbeddedFiles(JSON.parse(await FS.readFile(metaPath, "utf-8")), cwd);
-    } finally {
-      await FS.rm(scratch, {recursive: true, force: true});
-    }
-
-    if (embedded.length > 0) {
-      console.info(`  Embeds ${embedded.length} file(s):`);
-      for (const file of embedded) {
-        console.info(`    ${file.path}  ${file.size} bytes  sha256:${file.sha256}${file.dependency ? "  (from a dependency)" : ""}`);
+  // Each target's runtime, sealed (see BUN_CONTROL_ENV), unless asked not to.
+  const runtimes = new Map<string, string>();
+  const sealedDir = bunEnv ? null : await FS.mkdtemp(Path.join(OS.tmpdir(), "libuild-runtime-"));
+  try {
+    if (sealedDir !== null) {
+      const version = bunVersion.output.trim();
+      for (const target of targets) {
+        const sealed = Path.join(sealedDir, target.startsWith("windows") ? `bun-${target}.exe` : `bun-${target}`);
+        await FS.writeFile(sealed, sealBunRuntime(await FS.readFile(await bunRuntime(target, version, cwd, sealedDir))), {mode: 0o755});
+        runtimes.set(target, sealed);
       }
     }
 
-    for (const target of targets) {
-      const outDir = Path.join(buildDir, target);
-      await FS.mkdir(outDir, {recursive: true});
-      const outFile = Path.join(outDir, bin.name);
-      const args = ["build", "--compile", `--target=bun-${target}`, bin.source, `--outfile=${outFile}`];
-      if (bytecode) args.push("--bytecode", "--format=esm");
-      if (!autoload) args.push("--no-compile-autoload-dotenv", "--no-compile-autoload-bunfig");
-      if (bin.flags.length > 0) args.push(`--compile-exec-argv=${bin.flags.join(" ")}`);
-      const compiled = await run("bun", args, cwd, true);
-      if (compiled.code !== 0) {
-        throw new Error(`bun build --compile failed for ${bin.name} (${target}):\n${compiled.output.trim()}`);
+    for (const bin of bins) {
+      console.info(`Compiling ${bin.name} (${Path.relative(cwd, bin.source)})...`);
+
+      // First the bundle alone, for Bun's account of what went into it.
+      const scratch = await FS.mkdtemp(Path.join(OS.tmpdir(), "libuild-compile-"));
+      let embedded: EmbeddedFile[];
+      try {
+        const metaPath = Path.join(scratch, "meta.json");
+        const bundled = await run("bun", ["build", bin.source, "--target=bun", `--outdir=${Path.join(scratch, "out")}`, `--metafile=${metaPath}`], cwd, true);
+        if (bundled.code !== 0) {
+          throw new Error(`bun build failed for ${bin.name}:\n${bundled.output.trim()}`);
+        }
+        embedded = await checkEmbeddedFiles(JSON.parse(await FS.readFile(metaPath, "utf-8")), cwd);
+      } finally {
+        await FS.rm(scratch, {recursive: true, force: true});
       }
-      // What it carries is written beside it, so a release can say so.
-      await FS.writeFile(`${outFile}${MANIFEST_SUFFIX}`, manifestText(embedded));
-      const built = target.startsWith("windows") ? `${outFile}.exe` : outFile;
-      const size = await FS.stat(built).then((stat) => stat.size, () => 0);
-      console.info(`  ${Path.relative(cwd, built)}  ${(size / 1024 / 1024).toFixed(1)} MB`);
+
+      if (embedded.length > 0) {
+        console.info(`  Embeds ${embedded.length} file(s):`);
+        for (const file of embedded) {
+          console.info(`    ${file.path}  ${file.size} bytes  sha256:${file.sha256}${file.dependency ? "  (from a dependency)" : ""}`);
+        }
+      }
+
+      for (const target of targets) {
+        const outDir = Path.join(buildDir, target);
+        await FS.mkdir(outDir, {recursive: true});
+        const outFile = Path.join(outDir, bin.name);
+        const args = ["build", "--compile", `--target=bun-${target}`, bin.source, `--outfile=${outFile}`];
+        if (bytecode) args.push("--bytecode", "--format=esm");
+        if (!autoload) args.push("--no-compile-autoload-dotenv", "--no-compile-autoload-bunfig");
+        if (bin.flags.length > 0) args.push(`--compile-exec-argv=${bin.flags.join(" ")}`);
+        const runtime = runtimes.get(target);
+        if (runtime !== undefined) args.push(`--compile-executable-path=${runtime}`);
+        const compiled = await run("bun", args, cwd, true);
+        if (compiled.code !== 0) {
+          throw new Error(`bun build --compile failed for ${bin.name} (${target}):\n${compiled.output.trim()}`);
+        }
+        // What it carries is written beside it, so a release can say so.
+        await FS.writeFile(`${outFile}${MANIFEST_SUFFIX}`, manifestText(embedded));
+        const built = target.startsWith("windows") ? `${outFile}.exe` : outFile;
+        const size = await FS.stat(built).then((stat) => stat.size, () => 0);
+        console.info(`  ${Path.relative(cwd, built)}  ${(size / 1024 / 1024).toFixed(1)} MB`);
+      }
     }
+  } finally {
+    if (sealedDir !== null) await FS.rm(sealedDir, {recursive: true, force: true});
   }
 }
 
