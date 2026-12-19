@@ -167,13 +167,15 @@ program
   .option("--autoload", "Let the binary load .env and bunfig.toml from the directory it runs in")
   .option("--allow-bun-env", "Let whoever runs the binary use BUN_BE_BUN, BUN_OPTIONS and BUN_INSPECT, which run code of theirs in it")
   .option("--aot", "Compile to machine code ahead of time (Bun 1.5+): no JIT, no JIT entitlements, this machine's target only")
+  .option("--aot-allow-code-from-disk", "With --aot, let import(), require() and new Worker() load code from disk at run time, for plugins")
   .option("--trim", "Leave out the Bun and Node.js APIs the program never calls (Bun 1.5+)")
-  .action((targets: string[], options: { all?: boolean; bytecode?: boolean; autoload?: boolean; allowBunEnv?: boolean; aot?: boolean; trim?: boolean }) =>
+  .action((targets: string[], options: { all?: boolean; bytecode?: boolean; autoload?: boolean; allowBunEnv?: boolean; aot?: boolean; aotAllowCodeFromDisk?: boolean; trim?: boolean }) =>
     reported(() => compile(process.cwd(), targets ?? [], options.all || false, {
       bytecode: options.bytecode !== false,
       autoload: options.autoload === true,
       bunEnv: options.allowBunEnv === true,
       aot: options.aot === true,
+      aotCodeFromDisk: options.aotAllowCodeFromDisk === true,
       trim: options.trim === true,
     }))());
 

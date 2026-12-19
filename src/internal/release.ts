@@ -271,12 +271,19 @@ export interface CompileOptions {
   /**
    * Compile the program to machine code ahead of time (bun build --compile
    * --aot, Bun 1.5 and later; default false). The binary has no JIT, so a
-   * signed one needs no JIT entitlements, and it has no Bun command line
-   * and runs no code from outside it, so BUN_BE_BUN, BUN_OPTIONS and
-   * BUN_INSPECT are refused without sealing. It builds only for the
-   * machine it runs on, and carries no bytecode.
+   * signed one needs no JIT entitlements. It is still built from a sealed
+   * runtime: it refuses BUN_BE_BUN and BUN_OPTIONS by itself, but not once
+   * it may load code from disk (see aotCodeFromDisk). It builds only for
+   * the machine it runs on, and carries no bytecode.
    */
   aot?: boolean;
+  /**
+   * With aot, let import(), require() and new Worker() load code from disk
+   * at run time, as a program with plugins needs (--aot-allow-code-from-disk;
+   * default false). Bun's own AOT binary then honours BUN_OPTIONS --preload
+   * again, which the sealed runtime stops.
+   */
+  aotCodeFromDisk?: boolean;
   /**
    * Leave out the Bun and Node.js APIs the program never calls (--trim, Bun
    * 1.5 and later; default false). A removed API throws when it is called,
@@ -447,6 +454,8 @@ export async function compile(cwd: string, targetArgs: string[] = [], all = fals
   const bunEnv = options.bunEnv ?? false;
   const aot = options.aot ?? false;
   const trim = options.trim ?? false;
+  const aotCodeFromDisk = options.aotCodeFromDisk ?? false;
+  if (aotCodeFromDisk && !aot) throw new Error("--aot-allow-code-from-disk only means something with --aot.");
   const pkg = await readManifest(cwd);
   const targets = [...new Set(all ? ALL_TARGETS : targetArgs.length > 0 ? targetArgs.map(normalizeTarget) : [hostTarget()])];
 
@@ -497,10 +506,6 @@ export async function compile(cwd: string, targetArgs: string[] = [], all = fals
       throw new Error(`${flag} needs Bun 1.5 or later, and this is Bun ${bunVersion.output.trim()}, which would ignore it. Upgrade Bun, or leave out ${flag}.`);
     }
   }
-  if (aot && bunEnv) {
-    console.warn("  --allow-bun-env does nothing with --aot: the binary has no Bun command line and runs no code from outside it");
-  }
-
   const buildDir = Path.join(cwd, BUILD_DIR);
   const gitignore = await FS.readFile(Path.join(cwd, ".gitignore"), "utf-8").catch(() => null);
   if (gitignore !== null && !gitignore.split(/\r?\n/).some((line) => /^\/?build\/?$/.test(line.trim()))) {
@@ -509,8 +514,9 @@ export async function compile(cwd: string, targetArgs: string[] = [], all = fals
 
   // Each target's runtime, sealed (see BUN_CONTROL_ENV), unless asked not to.
   const runtimes = new Map<string, string>();
-  // An --aot binary refuses these variables itself, and is not built from a runtime one could seal.
-  const sealedDir = bunEnv || aot ? null : await FS.mkdtemp(Path.join(OS.tmpdir(), "libuild-runtime-"));
+  // --aot binaries too: Bun's refuses BUN_OPTIONS --preload only until it
+  // may load code from disk, and the next AOT option may open something else.
+  const sealedDir = bunEnv ? null : await FS.mkdtemp(Path.join(OS.tmpdir(), "libuild-runtime-"));
   try {
     if (sealedDir !== null) {
       const version = bunVersion.output.trim();
@@ -575,6 +581,7 @@ export async function compile(cwd: string, targetArgs: string[] = [], all = fals
         const args = ["build", "--compile", `--target=bun-${target}`, bin.source, `--outfile=${outFile}`];
         if (aot) args.push("--aot");
         else if (bytecode) args.push("--bytecode", "--format=esm");
+        if (aotCodeFromDisk) args.push("--aot-allow-code-from-disk");
         if (trim) args.push("--trim");
         if (!autoload) args.push("--no-compile-autoload-dotenv", "--no-compile-autoload-bunfig");
         if (bin.flags.length > 0) args.push(`--compile-exec-argv=${bin.flags.join(" ")}`);

@@ -2,6 +2,7 @@ import {test, expect} from "../src/test.ts";
 import * as FS from "fs/promises";
 import * as Path from "path";
 import {spawnSync} from "child_process";
+import {pathToFileURL} from "url";
 import {build, isPrerelease} from "../src/internal/libuild.ts";
 import {archive, checkEmbeddedFiles, compile, formula, formulaClassName, formulaDescription, formulaText, hostTarget, normalizeTarget, sealBunRuntime, bunHonours, BUN_CONTROL_ENV, bunAtLeast} from "../src/internal/release.ts";
 import {bunShebangFlags, unsafeFlag} from "../src/internal/shebang.ts";
@@ -340,6 +341,34 @@ test("compile --aot builds machine code that keeps its shebang flags and refuses
   expect((await quietly(() => compile(testDir, [], false, {aot: true, trim: true}))).error).toBeUndefined();
   expect(runWith({}).trim()).toBe("hello aot --smol");
   expect((await FS.stat(binary)).size).toBeLessThan(aotSize);
+
+  await removeTempDir(testDir);
+}, 300000);
+
+test("compile --aot --aot-allow-code-from-disk loads plugins, and still ignores BUN_OPTIONS", async () => {
+  if (!bunAtLeast(bunVersion, "1.5.0")) return;
+  const testDir = await createTempDir("compile-aot-disk");
+  await writeProject(testDir, {bin: {tool: "bin/tool.ts"}}, {
+    "bin/tool.ts": '#!/usr/bin/env bun\nconst plugin = process.argv[2];\nif (plugin) await import(plugin);\nconsole.log("tool ran");\n',
+  });
+  const plugin = Path.join(testDir, "plugin.js");
+  await FS.writeFile(plugin, 'console.log("PLUGIN LOADED");\n');
+  const preload = Path.join(testDir, "preload.js");
+  await FS.writeFile(preload, 'console.log("PRELOAD RAN");\n');
+  const binary = Path.join(testDir, "build", hostTarget(), process.platform === "win32" ? "tool.exe" : "tool");
+  const runWith = (env: Record<string, string>, args: string[] = []) => {
+    const result = spawnSync(binary, args, {encoding: "utf-8", env: {...process.env, ...env}});
+    return `${result.stdout}${result.stderr}`;
+  };
+
+  expect((await quietly(() => compile(testDir, [], false, {aotCodeFromDisk: true}))).error).toContain("only means something with --aot");
+  expect((await quietly(() => compile(testDir, [], false, {aot: true, aotCodeFromDisk: true}))).error).toBeUndefined();
+  expect(runWith({}, [pathToFileURL(plugin).href])).toContain("PLUGIN LOADED");
+  // Bun's own runtime runs this preload in such a binary; the sealed one does not.
+  const preloaded = runWith({BUN_OPTIONS: `--preload=${preload}`});
+  expect(preloaded).toContain("tool ran");
+  expect(preloaded).not.toContain("PRELOAD RAN");
+  expect(runWith({BUN_BE_BUN: "1"}, ["-e", 'console.log("RAN AS BUN")'])).not.toContain("RAN AS BUN");
 
   await removeTempDir(testDir);
 }, 300000);
