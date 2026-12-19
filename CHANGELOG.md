@@ -2,6 +2,13 @@
 
 All notable changes to this project will be documented in this file.
 
+## [Unreleased]
+
+### Added
+- **`libuild compile --aot` compiles to machine code ahead of time** (`bun build --compile --aot`, Bun 1.5 and later). The binary is smaller and starts faster, and has no JIT: signed with the hardened runtime and no entitlements, an AOT binary ran at full speed with `bun:ffi` working, where the same JIT binary ran about 12x slower and `bun:ffi` failed. It has no Bun command line and loads no code from outside itself, so it refuses `BUN_BE_BUN`, `BUN_OPTIONS` and `BUN_INSPECT` itself, and is not built from a sealed runtime. It builds only for the machine it runs on: with `--all` or another machine's target, compile stops before building anything. No bytecode is added, since there is nothing left to parse. Shebang flags are carried as before.
+- **`libuild compile --trim`** leaves out the Bun and Node.js APIs the program never calls (Bun 1.5 and later), with or without `--aot`. On macOS arm64 a hello world is 139 MB plain, 53 MB with `--aot` and 19.5 MB with `--aot --trim`.
+- Both need Bun 1.5: earlier Bun ignores flags it does not know, so an `--aot` build would quietly have been an ordinary one, and compile says so instead.
+
 ## [0.2.38] - 2026-12-17
 
 ### Changed

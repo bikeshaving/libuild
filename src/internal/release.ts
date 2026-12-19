@@ -268,6 +268,32 @@ export interface CompileOptions {
    * (default false). See BUN_CONTROL_ENV.
    */
   bunEnv?: boolean;
+  /**
+   * Compile the program to machine code ahead of time (bun build --compile
+   * --aot, Bun 1.5 and later; default false). The binary has no JIT, so a
+   * signed one needs no JIT entitlements, and it has no Bun command line
+   * and runs no code from outside it, so BUN_BE_BUN, BUN_OPTIONS and
+   * BUN_INSPECT are refused without sealing. It builds only for the
+   * machine it runs on, and carries no bytecode.
+   */
+  aot?: boolean;
+  /**
+   * Leave out the Bun and Node.js APIs the program never calls (--trim, Bun
+   * 1.5 and later; default false). A removed API throws when it is called,
+   * not when the binary is built, so run the trimmed binary before
+   * shipping it.
+   */
+  trim?: boolean;
+}
+
+/** Whether Bun version `version` ("1.5.0", "1.5.0-canary.3") is at least `minimum`. */
+export function bunAtLeast(version: string, minimum: string): boolean {
+  const parts = (v: string) => v.replace(/^v/, "").split(/[-+]/)[0].split(".").map((n) => Number.parseInt(n, 10) || 0);
+  const [a, b] = [parts(version), parts(minimum)];
+  for (let i = 0; i < 3; i++) {
+    if ((a[i] ?? 0) !== (b[i] ?? 0)) return (a[i] ?? 0) > (b[i] ?? 0);
+  }
+  return true;
 }
 
 /**
@@ -419,6 +445,8 @@ export async function compile(cwd: string, targetArgs: string[] = [], all = fals
   const bytecode = options.bytecode ?? true;
   const autoload = options.autoload ?? false;
   const bunEnv = options.bunEnv ?? false;
+  const aot = options.aot ?? false;
+  const trim = options.trim ?? false;
   const pkg = await readManifest(cwd);
   const targets = [...new Set(all ? ALL_TARGETS : targetArgs.length > 0 ? targetArgs.map(normalizeTarget) : [hostTarget()])];
 
@@ -448,9 +476,29 @@ export async function compile(cwd: string, targetArgs: string[] = [], all = fals
     console.info(`  Skipping ${name}: its shebang does not name Bun`);
   }
 
+  if (aot) {
+    const foreign = targets.filter((target) => target !== hostTarget());
+    if (foreign.length > 0) {
+      throw new Error(
+        `--aot compiles to machine code for the machine it runs on (${hostTarget()}), so it cannot build ${foreign.join(", ")}. ` +
+        `Build each target on a machine of its own, or leave out --aot to cross-compile.`,
+      );
+    }
+  }
+
   const bunVersion = await run("bun", ["--version"], cwd, true);
   if (bunVersion.code !== 0) {
     throw new Error("libuild compile needs Bun on PATH: https://bun.sh");
+  }
+  // Bun before 1.5 ignores flags it does not know, so an --aot build would
+  // quietly be an ordinary one.
+  for (const [wanted, flag] of [[aot, "--aot"], [trim, "--trim"]] as const) {
+    if (wanted && !bunAtLeast(bunVersion.output.trim(), "1.5.0")) {
+      throw new Error(`${flag} needs Bun 1.5 or later, and this is Bun ${bunVersion.output.trim()}, which would ignore it. Upgrade Bun, or leave out ${flag}.`);
+    }
+  }
+  if (aot && bunEnv) {
+    console.warn("  --allow-bun-env does nothing with --aot: the binary has no Bun command line and runs no code from outside it");
   }
 
   const buildDir = Path.join(cwd, BUILD_DIR);
@@ -461,7 +509,8 @@ export async function compile(cwd: string, targetArgs: string[] = [], all = fals
 
   // Each target's runtime, sealed (see BUN_CONTROL_ENV), unless asked not to.
   const runtimes = new Map<string, string>();
-  const sealedDir = bunEnv ? null : await FS.mkdtemp(Path.join(OS.tmpdir(), "libuild-runtime-"));
+  // An --aot binary refuses these variables itself, and is not built from a runtime one could seal.
+  const sealedDir = bunEnv || aot ? null : await FS.mkdtemp(Path.join(OS.tmpdir(), "libuild-runtime-"));
   try {
     if (sealedDir !== null) {
       const version = bunVersion.output.trim();
@@ -524,7 +573,9 @@ export async function compile(cwd: string, targetArgs: string[] = [], all = fals
         await FS.mkdir(outDir, {recursive: true});
         const outFile = Path.join(outDir, bin.name);
         const args = ["build", "--compile", `--target=bun-${target}`, bin.source, `--outfile=${outFile}`];
-        if (bytecode) args.push("--bytecode", "--format=esm");
+        if (aot) args.push("--aot");
+        else if (bytecode) args.push("--bytecode", "--format=esm");
+        if (trim) args.push("--trim");
         if (!autoload) args.push("--no-compile-autoload-dotenv", "--no-compile-autoload-bunfig");
         if (bin.flags.length > 0) args.push(`--compile-exec-argv=${bin.flags.join(" ")}`);
         const runtime = runtimes.get(target);

@@ -166,11 +166,15 @@ program
   .option("--no-bytecode", "Leave out the ahead-of-time bytecode (smaller, slower to start)")
   .option("--autoload", "Let the binary load .env and bunfig.toml from the directory it runs in")
   .option("--allow-bun-env", "Let whoever runs the binary use BUN_BE_BUN, BUN_OPTIONS and BUN_INSPECT, which run code of theirs in it")
-  .action((targets: string[], options: { all?: boolean; bytecode?: boolean; autoload?: boolean; allowBunEnv?: boolean }) =>
+  .option("--aot", "Compile to machine code ahead of time (Bun 1.5+): no JIT, no JIT entitlements, this machine's target only")
+  .option("--trim", "Leave out the Bun and Node.js APIs the program never calls (Bun 1.5+)")
+  .action((targets: string[], options: { all?: boolean; bytecode?: boolean; autoload?: boolean; allowBunEnv?: boolean; aot?: boolean; trim?: boolean }) =>
     reported(() => compile(process.cwd(), targets ?? [], options.all || false, {
       bytecode: options.bytecode !== false,
       autoload: options.autoload === true,
       bunEnv: options.allowBunEnv === true,
+      aot: options.aot === true,
+      trim: options.trim === true,
     }))());
 
 program

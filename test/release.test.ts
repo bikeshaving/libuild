@@ -3,7 +3,7 @@ import * as FS from "fs/promises";
 import * as Path from "path";
 import {spawnSync} from "child_process";
 import {build, isPrerelease} from "../src/internal/libuild.ts";
-import {archive, checkEmbeddedFiles, compile, formula, formulaClassName, formulaDescription, formulaText, hostTarget, normalizeTarget, sealBunRuntime, bunHonours, BUN_CONTROL_ENV} from "../src/internal/release.ts";
+import {archive, checkEmbeddedFiles, compile, formula, formulaClassName, formulaDescription, formulaText, hostTarget, normalizeTarget, sealBunRuntime, bunHonours, BUN_CONTROL_ENV, bunAtLeast} from "../src/internal/release.ts";
 import {bunShebangFlags, unsafeFlag} from "../src/internal/shebang.ts";
 import {createTempDir, removeTempDir} from "./test-utils.ts";
 
@@ -287,6 +287,71 @@ test("a compiled binary ignores BUN_BE_BUN and BUN_OPTIONS, unless --allow-bun-e
 
   await removeTempDir(testDir);
 }, 180000);
+
+test("bunAtLeast compares Bun versions, prereleases as their release", () => {
+  expect(bunAtLeast("1.5.0", "1.5.0")).toBe(true);
+  expect(bunAtLeast("1.5.0-canary.3", "1.5.0")).toBe(true);
+  expect(bunAtLeast("1.10.0", "1.5.0")).toBe(true);
+  expect(bunAtLeast("2.0.0", "1.5.0")).toBe(true);
+  expect(bunAtLeast("1.4.5", "1.5.0")).toBe(false);
+  expect(bunAtLeast("v1.4.99", "1.5.0")).toBe(false);
+});
+
+test("compile --aot refuses another machine's target before building anything", async () => {
+  const testDir = await createTempDir("compile-aot-target");
+  await writeProject(testDir, {bin: {tool: "bin/tool.ts"}}, {"bin/tool.ts": '#!/usr/bin/env bun\nconsole.log("tool");\n'});
+  const other = hostTarget() === "linux-x64" ? "darwin-arm64" : "linux-x64";
+  const refused = await quietly(() => compile(testDir, [other], false, {aot: true}));
+  expect(refused.error).toContain(`cannot build ${other}`);
+  expect((await quietly(() => compile(testDir, [], true, {aot: true}))).error).toContain("--aot compiles to machine code for the machine it runs on");
+  expect(await FS.stat(Path.join(testDir, "build")).then(() => true, () => false)).toBe(false);
+  await removeTempDir(testDir);
+});
+
+const bunVersion = spawnSync("bun", ["--version"], {encoding: "utf-8"}).stdout.trim();
+
+test("compile --aot builds machine code that keeps its shebang flags and refuses BUN_BE_BUN and BUN_OPTIONS; --trim makes it smaller", async () => {
+  if (!bunAtLeast(bunVersion, "1.5.0")) {
+    expect((await quietly(async () => {
+      const dir = await createTempDir("compile-aot-old");
+      await writeProject(dir, {bin: {tool: "bin/tool.ts"}}, {"bin/tool.ts": '#!/usr/bin/env bun\nconsole.log("tool");\n'});
+      try { return await compile(dir, [], false, {aot: true}); } finally { await removeTempDir(dir); }
+    })).error).toContain("--aot needs Bun 1.5 or later");
+    return;
+  }
+  const testDir = await createTempDir("compile-aot");
+  await writeProject(testDir, {bin: {tool: "bin/tool.ts"}}, {
+    "bin/tool.ts": '#!/usr/bin/env -S bun --smol\nconst greet = (who: string): string => `hello ${who}`;\nconsole.log(greet("aot"), process.execArgv.join(" "));\n',
+  });
+  const preload = Path.join(testDir, "preload.js");
+  await FS.writeFile(preload, 'console.log("PRELOAD RAN");\n');
+  const binary = Path.join(testDir, "build", hostTarget(), process.platform === "win32" ? "tool.exe" : "tool");
+  const runWith = (env: Record<string, string>, args: string[] = []) => {
+    const result = spawnSync(binary, args, {encoding: "utf-8", env: {...process.env, ...env}});
+    return `${result.stdout}${result.stderr}`;
+  };
+
+  expect((await quietly(() => compile(testDir, [], false, {aot: true}))).error).toBeUndefined();
+  expect(runWith({}).trim()).toBe("hello aot --smol");
+  expect(runWith({BUN_BE_BUN: "1"}, ["-e", 'console.log("RAN AS BUN")'])).not.toContain("RAN AS BUN");
+  expect(runWith({BUN_OPTIONS: `--preload=${preload}`})).not.toContain("PRELOAD RAN");
+  const aotSize = (await FS.stat(binary)).size;
+
+  expect((await quietly(() => compile(testDir, [], false, {aot: true, trim: true}))).error).toBeUndefined();
+  expect(runWith({}).trim()).toBe("hello aot --smol");
+  expect((await FS.stat(binary)).size).toBeLessThan(aotSize);
+
+  await removeTempDir(testDir);
+}, 300000);
+
+test("compile --aot stops on a type error", async () => {
+  if (!bunAtLeast(bunVersion, "1.5.0")) return;
+  const testDir = await createTempDir("compile-aot-types");
+  await writeProject(testDir, {bin: {tool: "bin/tool.ts"}}, {"bin/tool.ts": '#!/usr/bin/env bun\nconst n: number = "not a number";\nconsole.log(n);\n'});
+  const failed = await quietly(() => compile(testDir, [], false, {aot: true}));
+  expect(failed.error).toContain("TS2322");
+  await removeTempDir(testDir);
+}, 300000);
 
 test("compile, archive and formula: a binary that runs alone, packed, with a formula for it", async () => {
   const testDir = await createTempDir("compile");
