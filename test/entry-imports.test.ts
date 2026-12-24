@@ -3,6 +3,8 @@ import * as FS from "fs/promises";
 import * as Path from "path";
 import {pathToFileURL} from "url";
 import {build} from "../src/internal/libuild.ts";
+import {checkBuiltImports} from "../src/internal/linkcheck.ts";
+import {createRequire} from "module";
 import {createTempDir, removeTempDir} from "./test-utils.ts";
 
 // =============================================================================
@@ -171,4 +173,81 @@ test("the source map still points at the code after a rewritten import", async (
   expect(Math.max(...columns)).toBeLessThan(lines[line].length);
 
   await removeTempDir(testDir);
+}, 60000);
+
+// Found building revise: src/internal/merge.ts imports "./edit.js", which is
+// src/internal/edit.ts, and libuild 0.2.25 pointed it at the public entry
+// src/edit.ts instead. The built state.js then failed to import ("does not
+// provide an export named 'synthesize'") though the build had succeeded.
+test("a nested file named like an entry is not that entry, and a nested import of the entry is", async () => {
+  for (const layout of ["entry re-exports internal", "internal re-exports entry"]) {
+    const testDir = await createTempDir("nested-entry-name");
+    const internalDefines = layout === "entry re-exports internal";
+    const files: Record<string, string> = {
+      "package.json": JSON.stringify({name: "nested-entry-name", version: "1.0.0", type: "module", main: "src/edit.ts", exports: {"./edit": "./src/edit.ts", "./state": "./src/state.ts"}}),
+      "src/edit.ts": internalDefines
+        ? 'export {Edit} from "./internal/edit.js";\n'
+        : 'export class Edit {}\nexport function synthesize(): Edit { return new Edit(); }\n',
+      "src/internal/edit.ts": internalDefines
+        ? 'export class Edit {}\nexport function synthesize(): Edit { return new Edit(); }\n'
+        : 'export {Edit, synthesize} from "../edit.js";\n',
+      "src/internal/merge.ts": 'import {Edit, synthesize} from "./edit.js";\nexport function merge(): unknown { return synthesize(); }\nexport {Edit};\n',
+      "src/state.ts": 'export {merge, Edit} from "./internal/merge.js";\n',
+    };
+    for (const [file, text] of Object.entries(files)) {
+      await FS.mkdir(Path.dirname(Path.join(testDir, file)), {recursive: true});
+      await FS.writeFile(Path.join(testDir, file), text);
+    }
+    await build(testDir);
+    const distDir = Path.join(testDir, "dist");
+
+    const esmEdit = await import(pathToFileURL(Path.join(distDir, "edit.js")).href);
+    const esmState = await import(pathToFileURL(Path.join(distDir, "state.js")).href);
+    expect(esmState.merge()).toBeInstanceOf(esmState.Edit);
+    const require = createRequire(Path.join(distDir, "edit.cjs"));
+    const cjsEdit = require("./edit.cjs");
+    const cjsState = require("./state.cjs");
+    expect(cjsState.merge()).toBeInstanceOf(cjsState.Edit);
+    // When the entry defines Edit, every entry shares its one class.
+    if (!internalDefines) {
+      expect(esmState.Edit).toBe(esmEdit.Edit);
+      expect(cjsState.Edit).toBe(cjsEdit.Edit);
+    }
+    await removeTempDir(testDir);
+  }
+}, 120000);
+
+test("checkBuiltImports refuses built files that cannot be imported, without running them", async () => {
+  const distDir = await createTempDir("linkcheck");
+  const write = async (files: Record<string, string>) => {
+    await FS.rm(distDir, {recursive: true, force: true});
+    for (const [file, text] of Object.entries(files)) {
+      await FS.mkdir(Path.dirname(Path.join(distDir, file)), {recursive: true});
+      await FS.writeFile(Path.join(distDir, file), text);
+    }
+  };
+  const problem = () => checkBuiltImports(distDir).then(() => undefined, (error: Error) => error.message);
+
+  // Packages, builtins, JSON and other files that exist are fine; nothing runs.
+  await write({
+    "a.js": 'import "./never-runs.js";\nimport {x} from "./b.js";\nimport fs from "node:fs";\nimport pkg from "some-package";\nimport data from "./data.json" with {type: "json"};\nexport {x, fs, pkg, data};\nnew URL("./img.png", import.meta.url);\n',
+    "never-runs.js": 'throw new Error("ran");\n',
+    "b.js": "export const x = 1;\n",
+    "data.json": "{}\n",
+    "a.cjs": 'module.exports = require("./b.cjs");\n',
+    "b.cjs": "module.exports = {x: 1};\n",
+    "node_modules/dep/index.js": 'import {gone} from "./missing.js";\n',
+  });
+  expect(await problem()).toBeUndefined();
+
+  await write({"state.js": 'import {Edit, synthesize} from "./edit.js";\nexport {Edit, synthesize};\n', "edit.js": "export class Edit {}\n"});
+  expect(await problem()).toContain('No matching export in "edit.js" for import "synthesize"');
+
+  await write({"a.js": 'export * from "./_chunks/gone.js";\n'});
+  expect(await problem()).toContain("gone.js");
+
+  await write({"a.cjs": 'module.exports = require("./gone.cjs");\n'});
+  expect(await problem()).toContain("gone.cjs");
+
+  await removeTempDir(distDir);
 }, 60000);

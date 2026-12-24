@@ -6,6 +6,7 @@ import {spawn} from "child_process";
 // of cascading into every later build (see internal/esbuild.ts).
 import { build as esbuildBuild } from "./esbuild.ts";
 import {shiftSourceMap, addedLines, rootSourcesInDist} from "./sourcemap.ts";
+import {checkBuiltImports} from "./linkcheck.ts";
 import { formatMessages } from "esbuild";
 import {umdPlugin} from "../plugins/umd.js";
 import {externalEntrypointsPlugin} from "../plugins/external.js";
@@ -1604,6 +1605,7 @@ export async function build(cwd: string, save: boolean = false): Promise<{distPk
   }
 
   await rootSourcesInDist(distDir);
+  await checkBuiltImports(distDir);
 
   // Initialize auto-discovered files tracking
   const autoDiscoveredFiles: string[] = [];
