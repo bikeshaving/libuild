@@ -94,7 +94,7 @@ const program = new Command();
 program
   .name("libuild")
   .description("Zero-config library builds")
-  .version("0.2.38");
+  .version("0.2.39");
 
 program
   .command("build", { isDefault: true })

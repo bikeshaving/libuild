@@ -2,7 +2,7 @@
 
 All notable changes to this project will be documented in this file.
 
-## [Unreleased]
+## [0.2.39] - 2026-12-28
 
 ### Added
 - **The build checks that what it wrote can be imported.** After building, libuild links the built files back together with esbuild, leaving out every package and running nothing. It fails the build if a relative import or require names a file that isn't there, or an ES module imports a name the built file doesn't export. libuild before 0.2.34 (0.2.25, for one) could point a nested `./edit.js` at the public `edit` entry, and the build reported success while the package failed to import ("does not provide an export named 'synthesize'"); the check reports that output as an error. Run over ten existing packages' `dist`, it found nothing.
