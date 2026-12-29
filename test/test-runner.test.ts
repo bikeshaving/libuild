@@ -5,7 +5,7 @@ import * as Path from "path";
 import {fileURLToPath} from "url";
 import {createRequire} from "module";
 import {spawnSync} from "child_process";
-import {bundleTests, collectTests, packageTypeRefusal, parseBunOutput, parseDenoReport, parseEmptySuites, parseRegistered, parseRegisteredFiltered, parseRegisteredTodo, parseTapOutput, resolveTestTargets, shardFailure, stripRegistered, runTests} from "../src/internal/test-runner.ts";
+import {bundleTests, collectTests, packageTypeRefusal, parseBunOutput, parseDenoReport, orderBySlowest, parseEmptySuites, parseRegistered, parseRegisteredFiltered, parseRegisteredTodo, parseTapOutput, resolveTestTargets, shardFailure, stripRegistered, runTests} from "../src/internal/test-runner.ts";
 import {
   installSnapshotMatcher,
   wrapTestApi,
@@ -1866,4 +1866,36 @@ if (playwrightDir) test("-t filters browser tests too", async () => {
   expect(typo.out).toContain('no test name on chromium matched -t "seeed"');
 
   await removeTempDir(projDir);
+}, 120000);
+
+test("orderBySlowest starts the slowest files first, and files with no time before those", () => {
+  const root = Path.resolve("/proj");
+  const file = (name: string) => Path.join(root, "test", name);
+  // No package.json at /proj, so keys are relative to the root given.
+  const order = orderBySlowest(
+    [file("a.test.ts"), file("new1.test.ts"), file("b.test.ts"), file("c.test.ts"), file("new2.test.ts")],
+    root,
+    {"test/a.test.ts": 10, "test/b.test.ts": 3000, "test/c.test.ts": 200},
+  ).map((f) => Path.basename(f));
+  expect(order).toEqual(["new1.test.ts", "new2.test.ts", "b.test.ts", "c.test.ts", "a.test.ts"]);
+});
+
+test("each file's time is recorded in the package's node_modules/.cache, by its path in the package", async () => {
+  const {testDir, projDir} = await realConsumer("durations", {
+    "fast.test.ts": 'import {test} from "@b9g/libuild/test";\ntest("fast", () => {});\n',
+    "slow.test.ts": 'import {test} from "@b9g/libuild/test";\ntest("slow", async () => { await new Promise((r) => setTimeout(r, 400)); });\n',
+  });
+  const record = Path.join(projDir, "node_modules", ".cache", "libuild", "test-durations.json");
+  // The root is the test directory itself; the record still keys by the package path.
+  expect((await capturedRun({cwd: Path.join(projDir, "test"), platforms: ["node"], timeout: 60000})).ok).toBe(true);
+  const times = JSON.parse(await FS.readFile(record, "utf-8")).node;
+  expect(Object.keys(times).sort()).toEqual(["test/fast.test.ts", "test/slow.test.ts"]);
+  expect(times["test/slow.test.ts"]).toBeGreaterThan(times["test/fast.test.ts"]);
+
+  // A file that is gone is dropped from the record.
+  await FS.rm(Path.join(projDir, "test", "fast.test.ts"));
+  expect((await capturedRun({cwd: projDir, platforms: ["node"], timeout: 60000})).ok).toBe(true);
+  expect(Object.keys(JSON.parse(await FS.readFile(record, "utf-8")).node)).toEqual(["test/slow.test.ts"]);
+
+  await removeTempDir(testDir);
 }, 120000);

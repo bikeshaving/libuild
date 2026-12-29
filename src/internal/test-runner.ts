@@ -6,6 +6,7 @@
 
 import * as FS from "fs/promises";
 import { rmSync } from "fs";
+import * as FSSync from "fs";
 import * as Path from "path";
 import * as OS from "os";
 import { createServer, type Server } from "http";
@@ -1304,6 +1305,91 @@ async function runBunTests(bundlePath: string, timeout: number): Promise<ShardRu
   };
 }
 
+// ---------------------------------------------------------------------------
+// How long each file took last time, so the slowest start first. Files run a
+// few at a time, and a run lasts until its last file ends: termdom's slowest
+// file takes a minute, and started late it kept six of seven workers idle
+// for most of that minute. Kept per platform in the project's own
+// node_modules/.cache (a real directory of the project's, not a shared,
+// symlinked one), the same rule as the declaration cache.
+// ---------------------------------------------------------------------------
+type Durations = Record<string, Record<string, number>>;
+
+// The run's root may be a test directory inside the package (libuild test
+// tests/), so the package is the nearest directory above it with a
+// package.json, and files are recorded relative to that, whatever the root.
+function packageRoot(cwd: string): string | null {
+  let root = Path.resolve(cwd);
+  while (!FSSync.existsSync(Path.join(root, "package.json"))) {
+    if (Path.dirname(root) === root) return null;
+    root = Path.dirname(root);
+  }
+  return root;
+}
+
+const durationKey = (root: string, file: string): string =>
+  Path.relative(root, file).split(Path.sep).join("/");
+
+function durationsPath(cwd: string): string | null {
+  if (process.env.LIBUILD_NO_CACHE) return null;
+  const root = packageRoot(cwd);
+  if (!root) return null;
+  const modules = Path.join(root, "node_modules");
+  try {
+    if (!FSSync.lstatSync(modules).isDirectory()) return null;
+  } catch {
+    return null;
+  }
+  return Path.join(modules, ".cache", "libuild", "test-durations.json");
+}
+
+async function readDurations(cwd: string): Promise<Durations> {
+  const path = durationsPath(cwd);
+  if (!path) return {};
+  try {
+    const parsed = JSON.parse(await FS.readFile(path, "utf-8"));
+    return parsed && typeof parsed === "object" ? parsed : {};
+  } catch {
+    return {};
+  }
+}
+
+async function writeDurations(cwd: string, platform: string, durations: Record<string, number>): Promise<void> {
+  const path = durationsPath(cwd);
+  if (!path) return;
+  const all = await readDurations(cwd);
+  all[platform] = {...all[platform], ...durations};
+  // Files that no longer exist are dropped, so the record stays the size of the suite.
+  for (const table of Object.values(all)) {
+    for (const rel of Object.keys(table)) {
+      if (!FSSync.existsSync(Path.join(packageRoot(cwd) ?? cwd, rel))) delete table[rel];
+    }
+  }
+  try {
+    await FS.mkdir(Path.dirname(path), { recursive: true });
+    const temp = `${path}.${process.pid}.tmp`;
+    await FS.writeFile(temp, JSON.stringify(all));
+    await FS.rename(temp, path);
+  } catch {
+    // A record that can't be written only costs the ordering next time.
+  }
+}
+
+/**
+ * The files in the order to start them: slowest last time first, and files
+ * with no time recorded before all of those, since a new file may be slow.
+ * The sort is stable, so files with no times keep their discovery order.
+ */
+export function orderBySlowest(files: string[], cwd: string, durations: Record<string, number> = {}): string[] {
+  const root = packageRoot(cwd) ?? cwd;
+  const time = (file: string) => durations[durationKey(root, file)];
+  return [...files].sort((a, b) => {
+    const ta = time(a), tb = time(b);
+    if (ta === undefined || tb === undefined) return (ta === undefined ? 0 : 1) - (tb === undefined ? 0 : 1);
+    return tb - ta;
+  });
+}
+
 /**
  * Run every test file in its OWN process (per-file isolation is the default),
  * with bounded concurrency, and aggregate the shard results. Isolation frees
@@ -1330,6 +1416,8 @@ async function runShardedPlatform(
   const concurrency = Math.max(1, Math.min(maxConcurrency ?? ((OS.cpus().length || 2) - 1), files.length));
 
   const agg: TestResult = { platform, passed: 0, failed: 0, errors: [], skipped: 0, todo: 0, filtered: 0 };
+  const durations: Record<string, number> = {};
+  files = orderBySlowest(files, cwd, (await readDurations(cwd))[platform]);
   let next = 0;
 
   async function worker() {
@@ -1342,7 +1430,9 @@ async function runShardedPlatform(
       let shard: ShardRun;
       try {
         const bundle = await bundleTests([file], platform, tempDir, cwd, String(i), setupFile, updateSnapshots, coverageDir !== null);
+        const started = performance.now();
         shard = await runShard(bundle, timeout, shardEnv);
+        durations[durationKey(packageRoot(cwd) ?? cwd, file)] = Math.round(performance.now() - started);
         shard.result = requireFiltering(shard.result, shard.markers ?? "");
       } catch (error: any) {
         shard = {
@@ -1372,6 +1462,7 @@ async function runShardedPlatform(
   }
 
   await Promise.all(Array.from({ length: concurrency }, () => worker()));
+  await writeDurations(cwd, platform, durations);
   return agg;
 }
 
