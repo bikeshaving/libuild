@@ -2,6 +2,14 @@
 
 All notable changes to this project will be documented in this file.
 
+## [Unreleased]
+
+### Added
+- **`libuild test -t <pattern>`** (`--test-name-pattern`) runs only the tests whose full name, describe names included, matches a regular expression. It is applied by `@b9g/libuild/test` when tests register, so it means the same on bun, node, deno and in browsers, rather than whatever each runtime's own name flag does. Tests that don't match are reported as filtered out, separately from skipped; a pattern that matches nothing on a platform fails the run, and an invalid one is refused before anything runs. Tests that don't go through `@b9g/libuild/test` (an older copy, or `node:test` and `bun:test` imported directly) fail the run with `-t` instead of quietly running unfiltered. Asked for by termdom, whose fuzz files register one test per seed.
+
+### Fixed
+- On deno, a `describe` block with nothing in it was counted as a passing test.
+
 ## [0.2.39] - 2026-12-28
 
 ### Added

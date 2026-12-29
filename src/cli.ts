@@ -196,6 +196,7 @@ program
   .option("-p, --platform <platforms...>", "Platforms to test on (bun, node, deno, chromium, firefox, webkit)")
   .option("--debug", "Keep browser open for debugging")
   .option("--filter <patterns...>", "Glob pattern(s) selecting which test files to run")
+  .option("-t, --test-name-pattern <pattern>", "Run only tests whose full name (describe names included) matches this regular expression")
   .option("--timeout <ms>", "Per-file test timeout in milliseconds", "60000")
   .option("--concurrency <n>", "Max test files running at once per platform (default: CPU count - 1)")
   .option("-u, --update-snapshots", "Write/update snapshot files instead of comparing")
@@ -206,6 +207,7 @@ program
     platform?: string[];
     debug?: boolean;
     filter?: string[];
+    testNamePattern?: string;
     timeout?: string;
     concurrency?: string;
     updateSnapshots?: boolean;
@@ -251,6 +253,7 @@ program
       timeout: parseInt(options.timeout || "60000", 10),
       concurrency: options.concurrency ? parseInt(options.concurrency, 10) : undefined,
       updateSnapshots: options.updateSnapshots || false,
+      testNamePattern: options.testNamePattern,
       ...(options.coverage ? { coverage: { reporters: options.coverageReporter, dir: options.coverageDir } } : {}),
     });
 

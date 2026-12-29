@@ -5,7 +5,7 @@ import * as Path from "path";
 import {fileURLToPath} from "url";
 import {createRequire} from "module";
 import {spawnSync} from "child_process";
-import {bundleTests, collectTests, packageTypeRefusal, parseBunOutput, parseDenoReport, parseRegistered, parseRegisteredTodo, parseTapOutput, resolveTestTargets, shardFailure, stripRegistered, runTests} from "../src/internal/test-runner.ts";
+import {bundleTests, collectTests, packageTypeRefusal, parseBunOutput, parseDenoReport, parseEmptySuites, parseRegistered, parseRegisteredFiltered, parseRegisteredTodo, parseTapOutput, resolveTestTargets, shardFailure, stripRegistered, runTests} from "../src/internal/test-runner.ts";
 import {
   installSnapshotMatcher,
   wrapTestApi,
@@ -1762,3 +1762,108 @@ test("a dynamic import of a module in an import cycle settles when a shared modu
 
   await removeTempDir(testDir);
 }, 60000);
+
+// termdom's fuzz suite registers one test per seed; rerunning one seed took
+// the whole file. -t filters by full name at registration, in libuild's own
+// wrappers, so it means the same on every runtime.
+async function capturedRun(options: Parameters<typeof runTests>[0]): Promise<{ok: boolean; out: string}> {
+  const lines: string[] = [];
+  const {log, error} = console;
+  console.log = (...args: unknown[]) => { lines.push(args.join(" ")); };
+  console.error = (...args: unknown[]) => { lines.push(args.join(" ")); };
+  try {
+    const ok = await runTests(options);
+    return {ok, out: lines.join("\n").replace(/\x1b\[[0-9;]*m/g, "")};
+  } finally {
+    console.log = log;
+    console.error = error;
+  }
+}
+
+const NAMED_TESTS =
+  'import {test, describe, expect} from "@b9g/libuild/test";\n' +
+  'describe("random boxed rules", () => {\n' +
+  '  for (const seed of [1, 2007, 3]) test(`style as a fresh page, seed ${seed}`, () => expect(seed).toBeGreaterThan(0));\n' +
+  '  test.each([[5]])("each row %d", (n) => expect(n).toBe(5));\n' +
+  '});\n' +
+  'test("plain", () => { throw new Error("plain should have been filtered out"); });\n' +
+  'test.skip("boxed skip", () => {});\n' +
+  'test.todo("boxed todo");\n';
+
+test("-t runs only tests whose full name matches, and counts the rest as filtered out", async () => {
+  const {testDir, projDir} = await realConsumer("name-pattern", {
+    "a.test.ts": NAMED_TESTS,
+    "b.test.ts": 'import {test} from "@b9g/libuild/test";\ntest("unrelated", () => { throw new Error("ran"); });\n',
+  });
+  const platforms = (hasDeno ? ["bun", "node", "deno"] : ["bun", "node"]) as ("bun" | "node" | "deno")[];
+  const run = (testNamePattern: string) => capturedRun({cwd: projDir, platforms, timeout: 120000, testNamePattern});
+
+  // The describe name is part of the full name, in either spelling.
+  for (const pattern of ["seed 2007$", "boxed rules > style.*2007", "boxed rules style as a fresh page, seed 2007"]) {
+    const {ok, out} = await run(pattern);
+    expect(ok).toBe(true);
+    for (const platform of platforms) expect(out).toContain(`${platform}: 1 passed, 0 failed, 7 filtered out`);
+  }
+  // skip/todo that match are reported as skip/todo, not filtered out.
+  const boxed = await run("boxed");
+  expect(boxed.ok).toBe(true);
+  expect(boxed.out).toContain("bun: 4 passed, 0 failed, 1 todo, 1 skipped, 2 filtered out");
+  // .each rows are matched by their formatted names.
+  expect((await run("each row 5")).out).toContain("node: 1 passed, 0 failed, 7 filtered out");
+
+  // A pattern that matches nothing fails, on each platform, instead of passing empty.
+  const typo = await run("seeed");
+  expect(typo.ok).toBe(false);
+  for (const platform of platforms) expect(typo.out).toContain(`no test name on ${platform} matched -t "seeed" (8 filtered out)`);
+  // An invalid pattern is refused before anything runs.
+  const invalid = await capturedRun({cwd: projDir, platforms: ["node"], timeout: 30000, testNamePattern: "("});
+  expect(invalid.ok).toBe(false);
+  expect(invalid.out).not.toContain("passed");
+
+  // Tests that don't go through @b9g/libuild/test can't be filtered, and
+  // must not pass as if they were.
+  await FS.writeFile(Path.join(projDir, "test", "c.test.ts"),
+    'import {test} from "node:test";\ntest("seed 2007 direct", () => {});\ntest("other direct", () => {});\n');
+  const direct = await capturedRun({cwd: projDir, files: [Path.join(projDir, "test", "c.test.ts")], platforms: ["node"], timeout: 120000, testNamePattern: "seed 2007"});
+  expect(direct.ok).toBe(false);
+  expect(direct.out).toContain("-t was not applied");
+  await FS.rm(Path.join(projDir, "test", "c.test.ts"));
+
+  // Without -t everything registers again (the pattern does not leak into later runs).
+  expect((await capturedRun({cwd: projDir, platforms: ["node"], timeout: 120000})).out).toContain("plain should have been filtered out");
+
+  await removeTempDir(testDir);
+}, 600000);
+
+test("parseRegisteredFiltered reads the marker's third number", () => {
+  expect(parseRegisteredFiltered("__LIBUILD_REGISTERED__ 3 1 4\n")).toBe(4);
+  expect(parseRegisteredFiltered("# __LIBUILD_REGISTERED__ 3 1\n")).toBe(0);
+  expect(parseRegisteredFiltered("nothing\n")).toBe(0);
+  expect(parseRegistered("__LIBUILD_REGISTERED__ 3 1 4\n")).toBe(3);
+  expect(parseRegisteredTodo("__LIBUILD_REGISTERED__ 3 1 4\n")).toBe(1);
+  expect(parseEmptySuites("__LIBUILD_REGISTERED__ 3 1 4 2\n")).toBe(2);
+  expect(parseEmptySuites("__LIBUILD_REGISTERED__ 3 1 4\n")).toBe(0);
+});
+
+if (playwrightDir) test("-t filters browser tests too", async () => {
+  const projDir = await createTempDir("name-pattern-browser");
+  await FS.mkdir(Path.join(projDir, "test"), {recursive: true});
+  await FS.mkdir(Path.join(projDir, "node_modules"), {recursive: true});
+  await FS.writeFile(Path.join(projDir, "package.json"), JSON.stringify({name: "np-browser", version: "0.0.1", type: "module"}));
+  await FS.symlink(playwrightDir, Path.join(projDir, "node_modules", "playwright"));
+  const api = fileURLToPath(new URL("../src/test.ts", import.meta.url));
+  await FS.writeFile(Path.join(projDir, "test", "a.test.ts"), NAMED_TESTS
+    .replace('"@b9g/libuild/test"', JSON.stringify(api))
+    // The browser runner has no .each.
+    .replace(/^  test\.each.*\n/m, ""));
+
+  const hit = await capturedRun({cwd: projDir, platforms: ["chromium"], timeout: 60000, testNamePattern: "seed 2007$"});
+  expect(hit.ok).toBe(true);
+  if (!hit.ok) console.error(hit.out);
+  expect(hit.out).toContain("browser (chromium): 1 passed, 0 failed, 5 filtered out");
+  const typo = await capturedRun({cwd: projDir, platforms: ["chromium"], timeout: 60000, testNamePattern: "seeed"});
+  expect(typo.ok).toBe(false);
+  expect(typo.out).toContain('no test name on chromium matched -t "seeed"');
+
+  await removeTempDir(projDir);
+}, 120000);

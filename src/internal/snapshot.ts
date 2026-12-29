@@ -23,6 +23,7 @@
 // needed at module init for the current-test variable. Browser bundles link
 // it against the node:async_hooks stub and never initialize this chunk.
 import {AsyncVariable} from "@b9g/async-context";
+import {testNameFilter, testNameMatches} from "./name-filter.ts";
 
 // ---------------------------------------------------------------------------
 // Runtime deps, loaded dynamically on node/bun only (never on browser).
@@ -96,6 +97,13 @@ const REGISTERED_MARKER = "__LIBUILD_REGISTERED__";
 
 let registeredCount = 0;
 let todoCount = 0;
+// Tests not registered because their name does not match `libuild test -t`.
+let filteredCount = 0;
+// describe blocks that registered neither a test nor another describe. Deno
+// reports such a block as a passing test of its own (its report has nothing
+// under it to show it is a block), and -t empties blocks routinely.
+let suiteCount = 0;
+let emptySuiteCount = 0;
 let emitScheduled = false;
 
 /**
@@ -111,9 +119,14 @@ let emitScheduled = false;
  * Browsers have no parent process parsing stdout, so this stays node/bun-only
  * rather than spamming the captured console output.
  */
-function noteRegistration(n: number = 1, todo: boolean = false): void {
-  registeredCount += n;
-  if (todo) todoCount += n;
+function noteRegistration(n: number = 1, todo: boolean = false, filtered: boolean = false): void {
+  if (filtered) filteredCount += n;
+  else registeredCount += n;
+  if (todo && !filtered) todoCount += n;
+  scheduleEmit();
+}
+
+function scheduleEmit(): void {
   // The `process` guard is defense in depth: today the browser path never
   // reaches this at all (test.ts only calls wrapTestApi on node/bun), but
   // nothing strips the marker from captured browser console output, so if
@@ -122,7 +135,7 @@ function noteRegistration(n: number = 1, todo: boolean = false): void {
   emitScheduled = true;
   queueMicrotask(() => {
     emitScheduled = false;
-    console.log(`${REGISTERED_MARKER} ${registeredCount} ${todoCount}`);
+    console.log(`${REGISTERED_MARKER} ${registeredCount} ${todoCount} ${filteredCount} ${emptySuiteCount}`);
   });
 }
 
@@ -144,8 +157,18 @@ function trackBody(name: unknown, fn: (...args: any[]) => any): (...args: any[])
 function trackSuite(name: unknown, fn: (...args: any[]) => any): (...args: any[]) => any {
   return withArity(function (this: any, ...args: any[]) {
     describeStack.push(String(name));
+    suiteCount++;
+    const tests = registeredCount, suites = suiteCount;
     let popped = false;
-    const pop = () => { if (!popped) { popped = true; describeStack.pop(); } };
+    const pop = () => {
+      if (popped) return;
+      popped = true;
+      describeStack.pop();
+      if (registeredCount === tests && suiteCount === suites) {
+        emptySuiteCount++;
+        scheduleEmit();
+      }
+    };
     try {
       const r = fn.apply(this, args);
       if (r && typeof r.then === "function") return Promise.resolve(r).finally(pop);
@@ -212,7 +235,16 @@ function wrapBlock(
           ? wrapBlock(registrar, track, counts, undefined, prop === "todoIf" && Boolean(args[0]))
           : registrar;
       }
-      if (counts) noteRegistration(1, isTodo);
+      if (counts) {
+        // `libuild test -t`: a test whose full name does not match is never
+        // registered, on every runtime alike, and is counted as filtered out.
+        const filter = testNameFilter();
+        if (filter && !testNameMatches(filter, [...describeStack, String(args[0])])) {
+          noteRegistration(1, isTodo, true);
+          return undefined;
+        }
+        noteRegistration(1, isTodo);
+      }
       // `boundThis` carries the PARENT block when this proxy came from a
       // sub-method read (see get): bun's sub-methods are branded and throw
       // unless called against the object they were read from.

@@ -5,6 +5,8 @@
  * Results are exposed via globalThis.__LIBUILD_TEST__ for Playwright to poll.
  */
 
+import {testNameFilter, testNameMatches} from "./name-filter.ts";
+
 /**
  * Minimal browser-compatible expect implementation
  */
@@ -272,6 +274,8 @@ declare global {
     failed: number;
     passed: number;
     skipped: number;
+    /** Tests not registered because their name does not match -t */
+    filtered: number;
     errors: Array<{ name: string; error: string }>;
     /** Uncaught errors BEFORE the runner started: registration was cut short */
     loadErrors: string[];
@@ -287,6 +291,7 @@ globalThis.__LIBUILD_TEST__ = {
   failed: 0,
   passed: 0,
   skipped: 0,
+  filtered: 0,
   errors: [],
   loadErrors: [],
   runtimeErrors: [],
@@ -364,7 +369,19 @@ export function describe(name: string, fn: () => void) {
   currentSuite = prev;
 }
 
+// `libuild test -t`: a test whose full name does not match is not
+// registered, and is counted as filtered out, as on bun, node and deno.
+function filteredOut(name: string): boolean {
+  const filter = testNameFilter();
+  if (!filter) return false;
+  const names = getSuiteChain(currentSuite).map((s) => s.name).filter(Boolean);
+  if (testNameMatches(filter, [...names, String(name)])) return false;
+  globalThis.__LIBUILD_TEST__.filtered++;
+  return true;
+}
+
 export function test(name: string, fn: TestFn) {
+  if (filteredOut(name)) return;
   tests.push({ name, fn, suite: currentSuite });
 }
 
@@ -373,7 +390,8 @@ export function test(name: string, fn: TestFn) {
 // every registration after it in the single browser bundle (the tests before
 // the throw still ran, so the run stayed green with tests missing). They tally
 // into `skipped` so the result reflects that tests were deliberately not run.
-function registerSkip(_name: string, _fn?: TestFn) {
+function registerSkip(name: string, _fn?: TestFn) {
+  if (filteredOut(name)) return;
   globalThis.__LIBUILD_TEST__.skipped++;
 }
 test.skip = registerSkip;

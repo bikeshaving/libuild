@@ -18,6 +18,7 @@ import { LITEST_GUARD, LITEST_MARKER } from "../plugins/litest.ts";
 import { createRequire } from "module";
 import { fileURLToPath, pathToFileURL } from "url";
 import { assetImportsPlugin } from "../plugins/assets.ts";
+import { TEST_NAME_PATTERN_ENV } from "./name-filter.ts";
 
 // ---------------------------------------------------------------------------
 // Color output. Zero-config, following the de-facto conventions: honor NO_COLOR
@@ -79,7 +80,7 @@ const REGISTERED_MARKER = "__LIBUILD_REGISTERED__";
 // console.log mentioning the marker, a bun code frame quoting the bundle -
 // hijack the count, and an `includes`-based strip deleted such lines from the
 // failure dump, eating exactly the output that explained the failure.
-const REGISTERED_LINE = new RegExp(`^\\s*(?:#\\s*)?${REGISTERED_MARKER}\\s+(\\d+)(?:\\s+(\\d+))?\\s*$`);
+const REGISTERED_LINE = new RegExp(`^\\s*(?:#\\s*)?${REGISTERED_MARKER}\\s+(\\d+)(?:\\s+(\\d+))?(?:\\s+(\\d+))?(?:\\s+(\\d+))?\\s*$`);
 
 /** Last registration total the child reported, or null if it reported none. */
 export function parseRegistered(output: string): number | null {
@@ -101,6 +102,63 @@ export function parseRegisteredTodo(output: string): number | null {
   for (const line of stripAnsi(output).split("\n")) {
     const m = line.match(REGISTERED_LINE);
     if (m) last = m[2] !== undefined ? parseInt(m[2], 10) : null;
+  }
+  return last;
+}
+
+/**
+ * Last filtered-out count the child reported: the marker's third number, how
+ * many tests `-t` kept from registering. 0 when the child reported none.
+ */
+export function parseRegisteredFiltered(output: string): number {
+  let last = 0;
+  for (const line of stripAnsi(output).split("\n")) {
+    const m = line.match(REGISTERED_LINE);
+    if (m) last = m[3] !== undefined ? parseInt(m[3], 10) : 0;
+  }
+  return last;
+}
+
+/**
+ * Whether the child's test API applied -t: its marker carries the filtered
+ * count. A file whose tests come from an older @b9g/libuild/test, or straight
+ * from node:test or bun:test, registers every test whatever the pattern.
+ */
+export function reportsFiltering(output: string): boolean {
+  let last = false;
+  for (const line of stripAnsi(output).split("\n")) {
+    const m = line.match(REGISTERED_LINE);
+    if (m) last = m[3] !== undefined;
+  }
+  return last;
+}
+
+const UNFILTERED_ERROR = {
+  name: "-t was not applied",
+  error: "these tests ran unfiltered: -t is applied by @b9g/libuild/test 0.2.40 or later, " +
+    "and they come from an older copy of it, or from node:test or bun:test directly. " +
+    "Upgrade @b9g/libuild, or import test and describe from @b9g/libuild/test.",
+};
+
+/**
+ * With -t, a shard whose tests ran unfiltered is a failure, not a pass: the
+ * run would look filtered and be the whole file.
+ */
+function requireFiltering(result: TestResult, output: string): TestResult {
+  if (!CHILD_ENV[TEST_NAME_PATTERN_ENV] || reportsFiltering(output)) return result;
+  if (result.passed + result.failed + (result.skipped ?? 0) + (result.todo ?? 0) === 0) return result;
+  return { ...result, failed: result.failed + 1, errors: [...result.errors, UNFILTERED_ERROR] };
+}
+
+/**
+ * Last count of empty describe blocks the child reported: the marker's
+ * fourth number. Deno reports each as a passing test (see runDenoTests).
+ */
+export function parseEmptySuites(output: string): number {
+  let last = 0;
+  for (const line of stripAnsi(output).split("\n")) {
+    const m = line.match(REGISTERED_LINE);
+    if (m) last = m[4] !== undefined ? parseInt(m[4], 10) : 0;
   }
   return last;
 }
@@ -148,6 +206,12 @@ export interface TestRunnerOptions {
    * reports go, relative to cwd.
    */
   coverage?: { reporters?: string[]; dir?: string };
+  /**
+   * Run only the tests whose full name (describe names included) matches
+   * this regular expression; the rest are counted as filtered out. A run in
+   * which a platform matches no test at all fails.
+   */
+  testNamePattern?: string;
 }
 
 export interface TestResult {
@@ -157,12 +221,16 @@ export interface TestResult {
   errors: Array<{ name: string; error: string }>;
   skipped?: number;
   todo?: number;
+  /** Tests not run because their name did not match the -t pattern. */
+  filtered?: number;
 }
 
 // One per-file shard's result plus its captured output (dumped on failure).
 interface ShardRun {
   result: TestResult;
   output: string;
+  /** The child's stdout with its registration markers, for requireFiltering. */
+  markers?: string;
 }
 
 const DEFAULT_PATTERNS = [
@@ -1039,8 +1107,10 @@ async function runNodeTests(bundlePath: string, timeout: number, env: NodeJS.Pro
       errors: reason ? [...errors, { name: "node test process did not complete", error: reason }] : errors,
       skipped,
       todo,
+      filtered: parseRegisteredFiltered(stdout),
     },
     output: stripRegistered(report + stdout + stderr),
+    markers: stdout,
   };
 }
 
@@ -1070,7 +1140,11 @@ async function runDenoTests(bundlePath: string, timeout: number): Promise<ShardR
 
   const report = await FS.readFile(reportPath, "utf-8").catch(() => "");
   const parsed = parseDenoReport(report);
-  const { passed, failed, errors, completed } = parsed;
+  const { failed, errors, completed } = parsed;
+  // Deno lists a describe block with nothing in it as a passing test, which
+  // -t makes common: a block whose every test was filtered out. The file
+  // counted its empty blocks, so that many of the passes are not tests.
+  const passed = Math.max(0, parsed.passed - parseEmptySuites(stdout));
   // Deno reports a todo test as skipped. The file itself counted how many it
   // registered as todo, so that many of the skipped are todo.
   const todo = Math.min(parseRegisteredTodo(stdout) ?? 0, parsed.skipped);
@@ -1089,8 +1163,10 @@ async function runDenoTests(bundlePath: string, timeout: number): Promise<ShardR
       errors: reason ? [...errors, { name: "deno test process did not complete", error: reason }] : errors,
       skipped,
       todo,
+      filtered: parseRegisteredFiltered(stdout),
     },
     output: stripRegistered(stdout + stderr),
+    markers: stdout,
   };
 }
 
@@ -1221,8 +1297,10 @@ async function runBunTests(bundlePath: string, timeout: number): Promise<ShardRu
       errors: reason ? [...errors, { name: "bun test process did not complete", error: reason }] : errors,
       skipped,
       todo,
+      filtered: parseRegisteredFiltered(output),
     },
     output: stripRegistered(output),
+    markers: output,
   };
 }
 
@@ -1251,7 +1329,7 @@ async function runShardedPlatform(
   const shardEnv: NodeJS.ProcessEnv = coverageDir && platform === "node" ? { NODE_V8_COVERAGE: coverageDir } : {};
   const concurrency = Math.max(1, Math.min(maxConcurrency ?? ((OS.cpus().length || 2) - 1), files.length));
 
-  const agg: TestResult = { platform, passed: 0, failed: 0, errors: [], skipped: 0, todo: 0 };
+  const agg: TestResult = { platform, passed: 0, failed: 0, errors: [], skipped: 0, todo: 0, filtered: 0 };
   let next = 0;
 
   async function worker() {
@@ -1265,6 +1343,7 @@ async function runShardedPlatform(
       try {
         const bundle = await bundleTests([file], platform, tempDir, cwd, String(i), setupFile, updateSnapshots, coverageDir !== null);
         shard = await runShard(bundle, timeout, shardEnv);
+        shard.result = requireFiltering(shard.result, shard.markers ?? "");
       } catch (error: any) {
         shard = {
           result: { platform, passed: 0, failed: 1, errors: [{ name: rel, error: error?.message ?? String(error) }], skipped: 0, todo: 0 },
@@ -1279,6 +1358,7 @@ async function runShardedPlatform(
       let line = `${failed ? red("✗") : green("✓")} ${rel}: ${green(`${r.passed} passed`)}, ${failed ? red(`${r.failed} failed`) : "0 failed"}`;
       if (r.todo) line += `, ${yellow(`${r.todo} todo`)}`;
       if (r.skipped) line += `, ${dim(`${r.skipped} skipped`)}`;
+      if (r.filtered) line += `, ${dim(`${r.filtered} filtered out`)}`;
       if (failed && shard.output.trim()) line += "\n" + shard.output.trimEnd();
       console.log(line);
 
@@ -1286,6 +1366,7 @@ async function runShardedPlatform(
       agg.failed += r.failed;
       agg.skipped = (agg.skipped ?? 0) + (r.skipped ?? 0);
       agg.todo = (agg.todo ?? 0) + (r.todo ?? 0);
+      agg.filtered = (agg.filtered ?? 0) + (r.filtered ?? 0);
       for (const e of r.errors) agg.errors.push({ name: `${rel} > ${e.name}`, error: e.error });
     }
   }
@@ -1302,7 +1383,8 @@ async function runBrowserTests(
   browser: "chromium" | "firefox" | "webkit",
   timeout: number,
   debug: boolean,
-  cwd: string
+  cwd: string,
+  testNamePattern?: string
 ): Promise<TestResult> {
   // Try to import playwright from the test project's node_modules
   let playwright: typeof import("playwright");
@@ -1330,7 +1412,8 @@ async function runBrowserTests(
   <meta charset="utf-8">
   <title>libuild tests</title>
 </head>
-<body>
+<body>${testNamePattern ? `
+  <script>globalThis.__LIBUILD_TEST_NAME_PATTERN__ = ${JSON.stringify(testNamePattern).replace(/</g, "\\u003c")};</script>` : ""}
   <script type="module" src="/bundle.js"></script>
 </body>
 </html>`;
@@ -1500,7 +1583,8 @@ async function runBrowserTests(
     // would merge as "suite silently disabled, CI green". A run that was
     // going to be empty never gets here (runTests returns early when no
     // files are found). All-skipped files land in `skipped`, not here.
-    if (results.passed + failed + (results.skipped ?? 0) === 0) {
+    // Everything filtered out by -t is not this; runTests reports it.
+    if (results.passed + failed + (results.skipped ?? 0) + (results.filtered ?? 0) === 0) {
       failed = 1;
       errors.push({
         name: "no tests ran",
@@ -1515,7 +1599,13 @@ async function runBrowserTests(
       passed: results.passed,
       failed,
       errors,
+      // An older copy of the browser runner has no filtered count, and
+      // ignores -t (see requireFiltering).
+      ...(testNamePattern && results.filtered === undefined && results.passed + failed + (results.skipped ?? 0) > 0
+        ? { failed: failed + 1, errors: [...errors, UNFILTERED_ERROR] }
+        : {}),
       skipped: results.skipped,
+      filtered: results.filtered ?? 0,
     };
   } finally {
     server!.close();
@@ -1542,6 +1632,7 @@ function printResults(results: TestResult[]): boolean {
     let summaryLine = `${status} ${result.platform}: ${green(`${result.passed} passed`)}, ${ok ? "0 failed" : red(`${result.failed} failed`)}`;
     if (result.todo) summaryLine += `, ${yellow(`${result.todo} todo`)}`;
     if (result.skipped) summaryLine += `, ${dim(`${result.skipped} skipped`)}`;
+    if (result.filtered) summaryLine += `, ${dim(`${result.filtered} filtered out`)}`;
     console.log(summaryLine);
 
     if (result.failed > 0) {
@@ -1613,7 +1704,20 @@ export async function runTests(options: Partial<TestRunnerOptions> = {}): Promis
     updateSnapshots: options.updateSnapshots || false,
     concurrency: options.concurrency ?? Math.max(1, (OS.cpus().length || 2) - 1),
     coverage: options.coverage ?? {},
+    testNamePattern: options.testNamePattern ?? "",
   };
+
+  if (opts.testNamePattern) {
+    try {
+      new RegExp(opts.testNamePattern);
+    } catch (error: any) {
+      console.error(red(`libuild test: -t ${JSON.stringify(opts.testNamePattern)} is not a regular expression: ${error.message}`));
+      return false;
+    }
+    CHILD_ENV[TEST_NAME_PATTERN_ENV] = opts.testNamePattern;
+  } else {
+    delete CHILD_ENV[TEST_NAME_PATTERN_ENV];
+  }
 
   // ESM-only, enforced for the whole run: a "type": "commonjs" package is
   // refused on every platform, not just where it happens to break.
@@ -1722,9 +1826,18 @@ export async function runTests(options: Partial<TestRunnerOptions> = {}): Promis
         console.log(`\nBuilding tests for ${platform}...`);
         const bundlePath = await bundleTests(testFiles, platform, tempDir, opts.cwd, "", setupFile, opts.updateSnapshots);
         console.log(`Running tests on ${platform}...`);
-        result = await runBrowserTests(bundlePath, platform, opts.timeout, opts.debug, opts.cwd);
+        result = await runBrowserTests(bundlePath, platform, opts.timeout, opts.debug, opts.cwd, opts.testNamePattern || undefined);
       }
 
+      // A pattern that matches nothing must not look like a pass: a typo in
+      // -t would otherwise "succeed" by running zero tests.
+      if (opts.testNamePattern && result.passed + result.failed + (result.skipped ?? 0) + (result.todo ?? 0) === 0) {
+        result.failed += 1;
+        result.errors.push({
+          name: "no test matched",
+          error: `no test name on ${platform} matched -t ${JSON.stringify(opts.testNamePattern)} (${result.filtered ?? 0} filtered out)`,
+        });
+      }
       results.push(result);
     }
 
