@@ -10,6 +10,9 @@ All notable changes to this project will be documented in this file.
 ### Fixed
 - On deno, a `describe` block with nothing in it was counted as a passing test.
 
+### Changed
+- **Rebuilds reuse the type-check behind the declarations.** Writing declarations was over 90% of a build (termdom: about 10s of 11s), nearly all of it TypeScript checking the program. That work is now kept between builds in the project's `node_modules/.cache/libuild`, as TypeScript's incremental build info plus the declarations it wrote, so a rebuild checks and emits only the files that changed, or whose types did. termdom's rebuild with nothing changed went from about 11s to 3.8s, and the output is the same byte for byte. Type errors are still reported from the cache on every build. No cache is kept where `node_modules` is missing or is a symlink to one shared with other projects; `LIBUILD_NO_CACHE=1` turns it off.
+
 ## [0.2.39] - 2026-12-28
 
 ### Added

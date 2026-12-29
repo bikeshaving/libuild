@@ -5,6 +5,7 @@ import { fileURLToPath, pathToFileURL } from "url";
 import * as ESBuild from "esbuild";
 import type TS from "typescript";
 import {shiftSourceMap, addedLines} from "../internal/sourcemap.ts";
+import * as Crypto from "crypto";
 
 export interface TypeScriptPluginOptions {
   tsConfigPath?: string;
@@ -211,9 +212,25 @@ const immutableSourceFiles = new Map<string, any>();
             compilerOptions.jsx ??= TS.JsxEmit.Preserve;
           }
 
+          // Between builds the type-check is cached (see declarationCache):
+          // TypeScript's incremental build info, and the declarations it
+          // wrote, so a rebuild checks and emits only what changed.
+          const cache = declarationCache(TS, resolvedRootDir, resolvedOutDir, checkOnly);
+          if (cache) {
+            // An option set to undefined is saved in the build info as a
+            // path ("declarationDir": "../..") and read back as a change, so
+            // every build re-emitted everything. Unset means absent.
+            for (const key of Object.keys(compilerOptions)) {
+              if (compilerOptions[key] === undefined) delete compilerOptions[key];
+            }
+            compilerOptions.incremental = true;
+            compilerOptions.tsBuildInfoFile = cache.buildInfo;
+            compilerOptions.outDir = cache.outDir;
+          }
+
           // Create program with explicit config to avoid tsconfig.json
           // interference, on a host that reuses parsed immutable inputs.
-          const host = TS.createCompilerHost(compilerOptions);
+          const host = cache ? TS.createIncrementalCompilerHost(compilerOptions) : TS.createCompilerHost(compilerOptions);
           const realGetSourceFile = host.getSourceFile.bind(host);
           host.getSourceFile = (fileName: string, languageVersion: any, ...rest: any[]) => {
             const immutable = /[\\/]node_modules[\\/]/.test(fileName) ||
@@ -234,7 +251,35 @@ const immutableSourceFiles = new Map<string, any>();
           // nothing: a .d.ts root produces no output.
           const litestTypes = litestDeclarationPath();
           const rootFiles = [...new Set([...resolvedTsFiles, ...project.files, ...(litestTypes ? [litestTypes] : [])])];
-          const program = TS.createProgram(rootFiles, compilerOptions, host);
+          // A diagnostics builder, not an emitting one: it says which files
+          // changed since the last build and keeps their diagnostics, while
+          // the declarations are emitted below for the bundle's files alone.
+          // (An emitting builder emits every file of the program, the tests
+          // and scripts too, checking each to do it.)
+          const builder = cache
+            ? TS.createSemanticDiagnosticsBuilderProgram(rootFiles, compilerOptions, host, TS.readBuilderProgram(compilerOptions, host))
+            : null;
+          const program = builder ? builder.getProgram() : TS.createProgram(rootFiles, compilerOptions, host);
+          const inRoot = (sf: TS.SourceFile) => isInside(resolvedRootDir, fs.realpathSync(sf.fileName));
+          // The files changed since the last build, or whose types did:
+          // checked now, and their declarations written again. Files outside
+          // the source directory are passed over unchecked, since their
+          // errors are not the build's to report.
+          const affected = new Set<string>();
+          let everything = !builder;
+          if (builder) {
+            for (;;) {
+              const next = builder.getSemanticDiagnosticsOfNextAffectedFile(undefined, (sf) => !inRoot(sf));
+              if (!next) break;
+              if (next.affected === program || !("fileName" in next.affected)) everything = true;
+              else affected.add(Path.resolve(fs.realpathSync(next.affected.fileName)));
+            }
+          }
+          // The builder answers from the build info for files that have not
+          // changed; the plain program checks them.
+          const diagnosticsOf = (sf: TS.SourceFile) => builder
+            ? [...builder.getSyntacticDiagnostics(sf), ...builder.getSemanticDiagnostics(sf)]
+            : [...program.getSyntacticDiagnostics(sf), ...program.getSemanticDiagnostics(sf)];
 
           // tsc writes declarations despite type errors, and so does this; but
           // an error here is otherwise invisible, since nothing type-checks
@@ -244,8 +289,8 @@ const immutableSourceFiles = new Map<string, any>();
           // build's to report. Per file, so program-wide diagnostics - a test
           // lying outside rootDir - are not reported either.
           const typeErrors = program.getSourceFiles()
-            .filter((sf) => isInside(resolvedRootDir, fs.realpathSync(sf.fileName)))
-            .flatMap((sf) => [...program.getSyntacticDiagnostics(sf), ...program.getSemanticDiagnostics(sf)])
+            .filter(inRoot)
+            .flatMap(diagnosticsOf)
             .filter((d) => d.category === TS.DiagnosticCategory.Error)
             // TS6059, a file outside rootDir, comes from the rootDir set here
             // (bin/ importing src/), not from anything the project wrote.
@@ -268,22 +313,37 @@ const immutableSourceFiles = new Map<string, any>();
             });
           }
 
+          // The output directory the program writes to: the cache's when
+          // there is one, from which the bundle's declarations are copied.
+          const emitDir = cache && !checkOnly ? cache.outDir : resolvedOutDir;
           // Custom writeFile to prevent emitting .d.ts files outside outDir
           // This can happen when files import from outside rootDir (e.g., bin importing from src)
-          const writeFile: TS.WriteFileCallback = (fileName, data, writeByteOrderMark, onError, sourceFiles) => {
+          const writeFile: TS.WriteFileCallback = (fileName, data, writeByteOrderMark) => {
             // Only write files that would go into the outDir
-            if (!isInside(resolvedOutDir, fileName)) {
+            if (!isInside(emitDir, fileName)) {
               return; // Skip files outside outDir
             }
             TS.sys.writeFile(fileName, data, writeByteOrderMark);
           };
 
           // Declarations for the bundle's files only; the rest of the program
-          // is there to be seen, not emitted.
-          const emitDiagnostics = checkOnly ? [] : resolvedTsFiles.flatMap((file) => {
-            const sourceFile = program.getSourceFile(file);
-            return sourceFile ? program.emit(sourceFile, writeFile).diagnostics : [];
-          });
+          // is there to be seen, not emitted. With a cache, only those that
+          // changed (or that the cache lacks) are emitted, into the cache,
+          // and every one is copied from there.
+          const emitDiagnostics: TS.Diagnostic[] = [];
+          if (!checkOnly) {
+            for (const file of resolvedTsFiles) {
+              const sourceFile = program.getSourceFile(file);
+              if (!sourceFile) continue;
+              const stale = everything || affected.has(Path.resolve(file)) ||
+                (cache !== null && !fs.existsSync(declarationPath(file, resolvedRootDir, cache.outDir)));
+              if (stale) emitDiagnostics.push(...program.emit(sourceFile, writeFile).diagnostics);
+              if (cache) await copyDeclaration(file, resolvedRootDir, cache.outDir, resolvedOutDir);
+            }
+          }
+          // emitBuildInfo is on every builder TypeScript has shipped since
+          // incremental builds came in (3.4), but it is not in the typings.
+          if (builder && cache) (builder as any).emitBuildInfo?.((fileName: string, data: string) => TS.sys.writeFile(fileName, data));
 
           if (emitDiagnostics.length > 0) {
             const diagnostics = TS.formatDiagnosticsWithColorAndContext(emitDiagnostics, {
@@ -322,6 +382,72 @@ const immutableSourceFiles = new Map<string, any>();
       });
     }
   };
+}
+
+/**
+ * Where a project keeps libuild's type-check between builds, or null when it
+ * keeps none: under the project's own node_modules/.cache, the usual place
+ * for a tool's cache, and only a real node_modules directory of the project's
+ * own - a symlinked one is shared (libuild's suite links fixtures to its own),
+ * and a cache there would collect an entry per temporary directory, forever.
+ *
+ * One entry per source directory, output directory and mode, so a project's
+ * cache stays the size of the project. TypeScript reads its version and the
+ * compiler options from the build info and starts over when they change.
+ */
+function declarationCache(TS: typeof import("typescript"), rootDir: string, outDir: string, checkOnly: boolean): {buildInfo: string; outDir: string} | null {
+  if (process.env.LIBUILD_NO_CACHE) return null;
+  for (const projectDir of [rootDir, Path.dirname(rootDir)]) {
+    const modules = Path.join(projectDir, "node_modules");
+    let stat: fsSync.Stats;
+    try {
+      stat = fsSync.lstatSync(modules);
+    } catch {
+      continue;
+    }
+    if (!stat.isDirectory()) return null;
+    const key = Crypto.createHash("sha256")
+      .update(`${TS.version}\0${rootDir}\0${outDir}\0${checkOnly}`)
+      .digest("hex").slice(0, 16);
+    const dir = Path.join(modules, ".cache", "libuild", "dts", key);
+    fsSync.mkdirSync(dir, {recursive: true});
+    return {buildInfo: Path.join(dir, "build.tsbuildinfo"), outDir: Path.join(dir, "out")};
+  }
+  return null;
+}
+
+/**
+ * Copy one source file's declaration (and its map) from the cache to the
+ * output directory. A map's sources are relative to where it lies, so they
+ * are rewritten for the place it is copied to. False when the cache has no
+ * declaration for the file.
+ */
+function declarationPath(source: string, rootDir: string, outDir: string): string {
+  const relative = Path.relative(rootDir, source);
+  const ext = Path.extname(relative);
+  const dtsExt = ext === ".mts" ? ".d.mts" : ext === ".cts" ? ".d.cts" : ".d.ts";
+  return Path.join(outDir, relative.slice(0, relative.length - ext.length) + dtsExt);
+}
+
+async function copyDeclaration(source: string, rootDir: string, cacheDir: string, outDir: string): Promise<boolean> {
+  const from = declarationPath(source, rootDir, cacheDir);
+  const to = declarationPath(source, rootDir, outDir);
+  let text: string;
+  try {
+    text = await FS.readFile(from, "utf-8");
+  } catch {
+    return false;
+  }
+  await FS.mkdir(Path.dirname(to), {recursive: true});
+  await FS.writeFile(to, text);
+  const map = await FS.readFile(`${from}.map`, "utf-8").catch(() => null);
+  if (map !== null) {
+    const parsed = JSON.parse(map);
+    parsed.sources = (parsed.sources ?? []).map((src: string) =>
+      Path.relative(Path.dirname(to), Path.resolve(Path.dirname(from), src)).split(Path.sep).join("/"));
+    await FS.writeFile(`${to}.map`, JSON.stringify(parsed));
+  }
+  return true;
 }
 
 async function addTripleSlashReferences(tsFiles: string[], outDir: string, rootDir: string) {
