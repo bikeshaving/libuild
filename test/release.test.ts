@@ -176,6 +176,30 @@ test("unsignedBytes gives a Mach-O the same bytes however it was signed, and lea
   expect(unsignedBytes(elf)).toBe(elf);
 });
 
+test("unsignedBytes gives a Windows executable the same bytes whatever its checksum and Authenticode signature", () => {
+  const pe = (checksum: number, signature: Buffer) => {
+    const program = Buffer.alloc(0x200);
+    program.writeUInt16LE(0x5a4d, 0);
+    program.writeUInt32LE(0x80, 0x3c);
+    program.writeUInt32LE(0x00004550, 0x80);
+    const optional = 0x80 + 24;
+    program.writeUInt16LE(0x20b, optional);
+    program.writeUInt32LE(checksum, optional + 64);
+    program.write("the program itself", 0x180);
+    if (signature.length > 0) {
+      program.writeUInt32LE(program.length, optional + 112 + 32);
+      program.writeUInt32LE(signature.length, optional + 112 + 36);
+    }
+    return Buffer.concat([program, signature]);
+  };
+  const plain = pe(0x5b245ba, Buffer.alloc(0));
+  expect(binarySha256(pe(0x1234, Buffer.alloc(0)))).toBe(binarySha256(plain));
+  expect(binarySha256(pe(0x9999, Buffer.from("an Authenticode signature")))).toBe(binarySha256(plain));
+  const changed = Buffer.from(plain);
+  changed.write("THE", 0x180);
+  expect(binarySha256(changed)).not.toBe(binarySha256(plain));
+});
+
 test("comparableBytes leaves out Bun's mark of bytecode written on another platform, and nothing else", () => {
   // Bun's module graph ends with its flags and a trailer; bit 10 marks cross-compiled bytecode.
   const graph = (flags: number) => {

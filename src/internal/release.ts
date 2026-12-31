@@ -881,9 +881,13 @@ export async function compile(cwd: string, targetArgs: string[] = [], all = fals
  * rewrites set to zero (LC_CODE_SIGNATURE's offset and size, and
  * __LINKEDIT's sizes). Bun's own ad-hoc signature, codesign's, and a
  * Developer ID signature with a timestamp, the hardened runtime and
- * entitlements all give the same bytes. Anything else is returned as it is.
+ * entitlements all give the same bytes. A Windows executable (PE): without
+ * its Authenticode signature (the certificate table and what it points to),
+ * and with the header's checksum, which covers every byte, set to zero.
+ * Anything else is returned as it is.
  */
 export function unsignedBytes(binary: Buffer): Buffer {
+  if (binary.length >= 64 && binary.readUInt16LE(0) === 0x5a4d) return unsignedPE(binary);
   if (binary.length < 32 || binary.readUInt32LE(0) !== 0xfeedfacf) return binary;
   const copy = Buffer.from(binary);
   const commands = copy.readUInt32LE(16);
@@ -906,6 +910,22 @@ export function unsignedBytes(binary: Buffer): Buffer {
     at += size;
   }
   return end < copy.length ? copy.subarray(0, end) : copy;
+}
+
+function unsignedPE(binary: Buffer): Buffer {
+  const pe = binary.readUInt32LE(0x3c);
+  if (pe + 24 + 152 > binary.length || binary.readUInt32LE(pe) !== 0x00004550) return binary;
+  const optional = pe + 24;
+  const magic = binary.readUInt16LE(optional);
+  // Data directories start at 96 in a PE32 optional header, 112 in PE32+; the certificate table is the fifth.
+  const directories = magic === 0x20b ? optional + 112 : magic === 0x10b ? optional + 96 : -1;
+  if (directories < 0 || directories + 40 > binary.length) return binary;
+  const copy = Buffer.from(binary);
+  copy.writeUInt32LE(0, optional + 64);
+  const certificates = copy.readUInt32LE(directories + 32);
+  const certificatesSize = copy.readUInt32LE(directories + 36);
+  copy.fill(0, directories + 32, directories + 40);
+  return certificatesSize > 0 && certificates > 0 && certificates < copy.length ? copy.subarray(0, certificates) : copy;
 }
 
 /** The end of the module graph Bun puts in each compiled binary; its flags are the 4 bytes before it. */

@@ -92,6 +92,7 @@ jobs:
           path: |
             test/fixtures/release-app/build/darwin-arm64/lbcheck
             test/fixtures/release-app/build/linux-x64/lbcheck
+            test/fixtures/release-app/build/windows-x64/lbcheck.exe
 
   reproducible-compare:
     name: the same binaries from every machine
