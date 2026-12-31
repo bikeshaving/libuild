@@ -5,7 +5,7 @@ import {spawnSync} from "child_process";
 import {createHash} from "crypto";
 import {pathToFileURL} from "url";
 import {build, isPrerelease} from "../src/internal/libuild.ts";
-import {archive, BINARY_SUMS, checkEmbeddedFiles, compile, DROPPED_ENV, gzip, tarball, formula, formulaClassName, formulaDescription, formulaText, hostTarget, normalizeTarget, sealBunRuntime, bunHonors, BUN_CONTROL_ENV, bunAtLeast} from "../src/internal/release.ts";
+import {archive, BINARY_SUMS, releasedBunRuntime, unzipFile, checkEmbeddedFiles, compile, DROPPED_ENV, gzip, tarball, formula, formulaClassName, formulaDescription, formulaText, hostTarget, normalizeTarget, sealBunRuntime, bunHonors, BUN_CONTROL_ENV, bunAtLeast} from "../src/internal/release.ts";
 import {bunShebangFlags, unsafeFlag} from "../src/internal/shebang.ts";
 import {createTempDir, removeTempDir} from "./test-utils.ts";
 
@@ -78,6 +78,68 @@ test("tarball packs the same files into the same bytes, owned by nobody, at the 
   expect(gz.readUInt32LE(4)).toBe(0);
   expect(gz.equals(gzip(tar))).toBe(true);
 });
+
+test("unzipFile reads a stored file and a deflated one, and nothing else", async () => {
+  const {deflateRawSync, crc32} = await import("zlib");
+  // A zip with "a/bun" deflated and "a/readme" stored.
+  const entries = [{name: "a/bun", data: Buffer.from("runtime ".repeat(100)), method: 8}, {name: "a/readme", data: Buffer.from("hi"), method: 0}];
+  const locals: Buffer[] = [];
+  const centrals: Buffer[] = [];
+  let offset = 0;
+  for (const entry of entries) {
+    const body = entry.method === 8 ? deflateRawSync(entry.data) : entry.data;
+    const name = Buffer.from(entry.name);
+    const local = Buffer.alloc(30);
+    local.writeUInt32LE(0x04034b50, 0);
+    local.writeUInt16LE(entry.method, 8);
+    local.writeUInt32LE(crc32(entry.data), 14);
+    local.writeUInt32LE(body.length, 18);
+    local.writeUInt32LE(entry.data.length, 22);
+    local.writeUInt16LE(name.length, 26);
+    const central = Buffer.alloc(46);
+    central.writeUInt32LE(0x02014b50, 0);
+    central.writeUInt16LE(entry.method, 10);
+    central.writeUInt32LE(crc32(entry.data), 16);
+    central.writeUInt32LE(body.length, 20);
+    central.writeUInt32LE(entry.data.length, 24);
+    central.writeUInt16LE(name.length, 28);
+    central.writeUInt32LE(offset, 42);
+    locals.push(local, name, body);
+    centrals.push(central, name);
+    offset += 30 + name.length + body.length;
+  }
+  const directory = Buffer.concat(centrals);
+  const end = Buffer.alloc(22);
+  end.writeUInt32LE(0x06054b50, 0);
+  end.writeUInt16LE(entries.length, 8);
+  end.writeUInt16LE(entries.length, 10);
+  end.writeUInt32LE(directory.length, 12);
+  end.writeUInt32LE(offset, 16);
+  const zip = Buffer.concat([...locals, directory, end]);
+  expect(unzipFile(zip, (name) => name === "a/bun")?.toString()).toBe(entries[0].data.toString());
+  expect(unzipFile(zip, (name) => name === "a/readme")?.toString()).toBe("hi");
+  expect(unzipFile(zip, (name) => name === "a/other")).toBe(null);
+  expect(() => unzipFile(Buffer.from("not a zip at all, just text"), () => true)).toThrow("not a zip");
+});
+
+test("compile builds from Bun's released runtime, checked, and replaces a kept copy that was changed", async () => {
+  const version = spawnSync("bun", ["--version"], {encoding: "utf-8"}).stdout.trim();
+  if (version.includes("-")) return;
+  const cache = await createTempDir("released-runtime");
+  const first = await releasedBunRuntime(hostTarget(), version, cache, cache);
+  expect(first).not.toBe(null);
+  // The same bytes as the Bun running this, which came from the same release.
+  const self = spawnSync("bun", ["-p", "process.execPath"], {encoding: "utf-8"}).stdout.trim();
+  const selfSum = createHash("sha256").update(await FS.readFile(self)).digest("hex");
+  if (first!.sha256 !== selfSum) console.info(`  (this machine's bun is not Bun's released ${hostTarget()} runtime: ${self})`);
+  expect(createHash("sha256").update(await FS.readFile(first!.path)).digest("hex")).toBe(first!.sha256);
+  // A copy changed where it is kept is not used: the release is checked again.
+  await FS.writeFile(first!.path, "#!/bin/sh\necho changed\n");
+  const again = await releasedBunRuntime(hostTarget(), version, cache, cache);
+  expect(again).toEqual(first);
+  expect(createHash("sha256").update(await FS.readFile(again!.path)).digest("hex")).toBe(first!.sha256);
+  await removeTempDir(cache);
+}, 300000);
 
 test("bunShebangFlags reads the runtime and its flags from the first line", () => {
   expect(bunShebangFlags("#!/usr/bin/env bun")).toEqual([]);
@@ -544,7 +606,7 @@ test("compile, archive and formula: a binary that runs alone, packed, with a for
   expect(sums).toMatch(new RegExp(`^[0-9a-f]{64}  ${base}\\.tar\\.gz$`, "m"));
   expect(await FS.readFile(Path.join(testDir, "build", `${base}.files.txt`), "utf-8")).toContain("data/greeting.txt");
   // What built it comes first, for whoever builds it again.
-  expect(await FS.readFile(Path.join(testDir, "build", `${base}.files.txt`), "utf-8")).toMatch(new RegExp(`^# built for ${target} by libuild \\(version unknown\\) with Bun \\d+\\.\\d+\\.\\d+\\S* \\(bytecode\\)\n`));
+  expect(await FS.readFile(Path.join(testDir, "build", `${base}.files.txt`), "utf-8")).toMatch(new RegExp(`^# built for ${target} by libuild \\(version unknown\\) with Bun \\d+\\.\\d+\\.\\d+\\S* \\(bytecode\\), from Bun's runtime: (sha256 [0-9a-f]{64}, as released|unchecked: a canary has no published checksums)\n`));
   // The binary's own checksum, which another machine's build matches.
   const builtBinary = await FS.readFile(Path.join(testDir, "build", target, exe));
   const binarySum = createHash("sha256").update(builtBinary).digest("hex");

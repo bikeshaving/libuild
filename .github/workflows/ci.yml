@@ -208,7 +208,7 @@ jobs:
           test "$version" = "1.2.3"
           said="$(./run/lbcheck | tr -d '\r')"
           echo "said: $said"
-          test "$said" = "hello from ${{ matrix.says }} --smol"
+          test "$said" = "hello from ${{ matrix.says }} --smol,--use-system-ca"
 
       # Built from a sealed copy of this target's Bun runtime, so these never
       # get to run code of their own in it (see BUN_CONTROL_ENV).
@@ -223,7 +223,7 @@ jobs:
           out="$(BUN_OPTIONS="--preload=$evil" ./run/lbcheck 2>&1 | tr -d '\r' || true)"
           echo "BUN_OPTIONS: $out"
           case "$out" in *ESCAPED*) exit 1;; esac
-          test "$out" = "hello from ${{ matrix.says }} --smol"
+          test "$out" = "hello from ${{ matrix.says }} --smol,--use-system-ca"
 
       - uses: actions/download-artifact@v4
         with:

@@ -252,8 +252,8 @@ export async function checkEmbeddedFiles(
  * builds it again to compare. Bun's revision, not only its version, since a
  * canary keeps the version of the release before it.
  */
-export function buildRecord(target: string, libuild: string, bunRevision: string, mode: string): string {
-  return `# built for ${target} by libuild ${libuild} with Bun ${bunRevision} (${mode})`;
+export function buildRecord(target: string, libuild: string, bunRevision: string, mode: string, runtime: string): string {
+  return `# built for ${target} by libuild ${libuild} with Bun ${bunRevision} (${mode}), from Bun's runtime: ${runtime}`;
 }
 
 function manifestText(record: string, files: EmbeddedFile[]): string {
@@ -372,8 +372,9 @@ export const CA_STORE_FLAGS = ["--use-system-ca", "--use-bundled-ca", "--use-ope
  *
  * process.execve starts the binary again without DROPPED_ENV in the same
  * process. It runs Bun's own JavaScript first, which is safe only because no
- * BUN_JSC_ option is set by then. Without execve (Windows), the binary
- * refuses those too.
+ * BUN_JSC_ option is set by then. On Windows, where process.execve exists
+ * but throws ERR_FEATURE_UNAVAILABLE_ON_PLATFORM (after an experimental-
+ * feature warning), the binary refuses those too.
  */
 export function envGuardSource(): string {
   const prefix = [...REFUSED_ENV_PREFIX].map((char, i) => `name[${i}] === ${JSON.stringify(char)}`).join(" && ");
@@ -395,7 +396,7 @@ export function envGuardSource(): string {
     `    process.exit(1);`,
     `  }`,
     `  if (libuildDropped !== "") {`,
-    `    if (typeof process.execve !== "function") {`,
+    `    if (process.platform === "win32" || typeof process.execve !== "function") {`,
     `      console.error("This program does not start with " + libuildDropped + " set: they change which certificates it trusts. It trusts the system's certificate store. Unset them and run it again.");`,
     `      process.exit(1);`,
     `    }`,
@@ -547,6 +548,90 @@ export async function bunHonors(name: string, cwd: string, runtime?: string): Pr
 const isFile = (path: string): Promise<boolean> => FS.stat(path).then((stat) => stat.isFile(), () => false);
 
 /** The Bun executable that `bun build --compile --target=bun-<target>` builds from. */
+const BUN_RELEASES = "https://github.com/oven-sh/bun/releases/download";
+
+/** Bun's name for a target's runtime and its release zip, as bun-linux-aarch64-musl. */
+function bunReleaseName(target: string): string {
+  const [os, arch, ...variant] = target.split("-");
+  return ["bun", os, arch === "arm64" ? "aarch64" : arch, ...variant].join("-");
+}
+
+/** The file in `zip` whose name passes `wanted`, or null: stored or deflated, as Bun's release zips are. */
+export function unzipFile(zip: Buffer, wanted: (name: string) => boolean): Buffer | null {
+  let end = zip.length - 22;
+  while (end >= 0 && zip.readUInt32LE(end) !== 0x06054b50) end--;
+  if (end < 0) throw new Error("not a zip: no end of central directory");
+  const count = zip.readUInt16LE(end + 10);
+  let at = zip.readUInt32LE(end + 16);
+  for (let i = 0; i < count; i++) {
+    if (zip.readUInt32LE(at) !== 0x02014b50) throw new Error("not a zip: a broken central directory");
+    const method = zip.readUInt16LE(at + 10);
+    const compressed = zip.readUInt32LE(at + 20);
+    const size = zip.readUInt32LE(at + 24);
+    const nameLength = zip.readUInt16LE(at + 28);
+    const extraLength = zip.readUInt16LE(at + 30);
+    const commentLength = zip.readUInt16LE(at + 32);
+    const local = zip.readUInt32LE(at + 42);
+    const name = zip.subarray(at + 46, at + 46 + nameLength).toString("utf-8");
+    at += 46 + nameLength + extraLength + commentLength;
+    if (!wanted(name)) continue;
+    const start = local + 30 + zip.readUInt16LE(local + 26) + zip.readUInt16LE(local + 28);
+    const data = zip.subarray(start, start + compressed);
+    const file = method === 0 ? Buffer.from(data) : method === 8 ? Zlib.inflateRawSync(data) : null;
+    if (file === null) throw new Error(`${name}: a zip compression method libuild does not read (${method})`);
+    if (file.length !== size) throw new Error(`${name}: ${file.length} bytes unzipped, where the zip says ${size}`);
+    return file;
+  }
+  return null;
+}
+
+async function download(url: string): Promise<Buffer> {
+  const response = await fetch(url);
+  if (!response.ok) throw new Error(`Could not download ${url}: ${response.status} ${response.statusText}`);
+  return Buffer.from(await response.arrayBuffer());
+}
+
+const sha256Of = (data: Uint8Array): string => Crypto.createHash("sha256").update(data).digest("hex");
+
+/**
+ * Bun's runtime for `target` as Bun released it, checked, and where it is
+ * kept: the release's zip, checked against the SHASUMS256.txt published
+ * with it, unzipped once into Bun's cache (libuild-runtimes/) and checked
+ * against that zip's runtime each time it is used. compile builds from
+ * this, for this machine's target too, not from whatever runtime is at
+ * hand, so that a binary is built from the bytes Bun published, however Bun
+ * was installed. Null for a canary, whose releases have no fixed checksums.
+ */
+export async function releasedBunRuntime(target: string, version: string, cwd: string, cacheDir?: string): Promise<{path: string; sha256: string} | null> {
+  if (version.includes("-")) return null;
+  const name = bunReleaseName(target);
+  const dir = cacheDir ?? Path.join((await run("bun", ["pm", "cache"], cwd, true)).output.trim(), "libuild-runtimes");
+  const path = Path.join(dir, `${name}-v${version}${target.startsWith("windows") ? ".exe" : ""}`);
+  const expected = await FS.readFile(`${path}.sha256`, "utf-8").then((text) => text.trim(), () => null);
+  if (expected !== null) {
+    const kept = await FS.readFile(path).catch(() => null);
+    if (kept !== null && sha256Of(kept) === expected) return {path, sha256: expected};
+  }
+
+  const release = `${BUN_RELEASES}/bun-v${version}`;
+  const sums = (await download(`${release}/SHASUMS256.txt`)).toString("utf-8");
+  const listed = sums.split(/\r?\n/).find((line) => line.trim().endsWith(`  ${name}.zip`))?.split(/\s+/)[0];
+  if (listed === undefined) throw new Error(`Bun ${version}'s SHASUMS256.txt lists no ${name}.zip, so libuild cannot check its runtime for ${target}.`);
+  const zip = await download(`${release}/${name}.zip`);
+  if (sha256Of(zip) !== listed) {
+    throw new Error(`${release}/${name}.zip is not the file Bun's SHASUMS256.txt lists (sha256 ${listed}, downloaded ${sha256Of(zip)}). Nothing was built from it.`);
+  }
+  const runtime = unzipFile(zip, (entry) => entry === `${name}/bun` || entry === `${name}/bun.exe`);
+  if (runtime === null) throw new Error(`${name}.zip from Bun ${version} has no ${name}/bun in it.`);
+  await FS.mkdir(dir, {recursive: true});
+  const partial = `${path}.${process.pid}.partial`;
+  await FS.writeFile(partial, runtime, {mode: 0o755});
+  await FS.rename(partial, path);
+  const sha256 = sha256Of(runtime);
+  await FS.writeFile(`${path}.sha256`, `${sha256}\n`);
+  return {path, sha256};
+}
+
 async function bunRuntime(target: string, version: string, cwd: string, scratch: string): Promise<string> {
   if (target === hostTarget()) {
     const self = await run("bun", ["-p", "process.execPath"], cwd, true);
@@ -636,19 +721,39 @@ export async function compile(cwd: string, targetArgs: string[] = [], all = fals
 
   // Each target's runtime, sealed (see BUN_CONTROL_ENV), unless asked not to.
   const runtimes = new Map<string, string>();
+  // What each binary is built from: Bun's released runtime, checked (see
+  // releasedBunRuntime), or a canary's, as it is.
+  const version = bunVersion.output.trim();
+  const released = new Map<string, string>();
+  const runtimeFor = async (target: string, scratch: string): Promise<string> => {
+    const checked = await releasedBunRuntime(target, version, cwd);
+    if (checked === null) {
+      released.set(target, "unchecked: a canary has no published checksums");
+      return bunRuntime(target, version, cwd, scratch);
+    }
+    released.set(target, `sha256 ${checked.sha256}, as released`);
+    return checked.path;
+  };
   // --aot binaries too: Bun's refuses BUN_OPTIONS --preload only until it
   // may load code from disk, and the next AOT option may open something else.
   const sealedDir = bunEnv ? null : await FS.mkdtemp(Path.join(OS.tmpdir(), "libuild-runtime-"));
   try {
-    if (sealedDir !== null) {
-      const version = bunVersion.output.trim();
+    if (sealedDir === null) {
+      // Unsealed, by request, and still Bun's released runtime.
+      const scratch = await FS.mkdtemp(Path.join(OS.tmpdir(), "libuild-runtime-"));
+      try {
+        for (const target of targets) runtimes.set(target, await runtimeFor(target, scratch));
+      } finally {
+        await FS.rm(scratch, {recursive: true, force: true});
+      }
+    } else {
       // The names this machine's Bun does not spell either, for a target's that does not.
       let hostMissing: Set<string> | undefined;
       const checked = new Set<string>();
       for (const target of targets) {
-        const {sealed, missing} = sealBunRuntime(await FS.readFile(await bunRuntime(target, version, cwd, sealedDir)));
+        const {sealed, missing} = sealBunRuntime(await FS.readFile(await runtimeFor(target, sealedDir)));
         for (const name of missing) {
-          hostMissing ??= new Set(sealBunRuntime(await FS.readFile(await bunRuntime(hostTarget(), version, cwd, sealedDir))).missing);
+          hostMissing ??= new Set(sealBunRuntime(await FS.readFile(await runtimeFor(hostTarget(), sealedDir))).missing);
           if (!hostMissing.has(name)) {
             // Present here but not there: what it means there cannot be tested here.
             throw new Error(
@@ -750,7 +855,7 @@ export async function compile(cwd: string, targetArgs: string[] = [], all = fals
             throw new Error(`bun build --compile failed for ${bin.name} (${target}):\n${compiled.output.trim()}`);
           }
           // What it carries is written beside it, so a release can say so.
-          await FS.writeFile(`${outFile}${MANIFEST_SUFFIX}`, manifestText(buildRecord(target, options.libuild ?? "(version unknown)", bunRevision, mode), embedded));
+          await FS.writeFile(`${outFile}${MANIFEST_SUFFIX}`, manifestText(buildRecord(target, options.libuild ?? "(version unknown)", bunRevision, mode, released.get(target) ?? "unknown"), embedded));
           const built = target.startsWith("windows") ? `${outFile}.exe` : outFile;
           const size = await FS.stat(built).then((stat) => stat.size, () => 0);
           console.info(`  ${Path.relative(cwd, built)}  ${(size / 1024 / 1024).toFixed(1)} MB`);
