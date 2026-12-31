@@ -22,6 +22,7 @@ import * as OS from "os";
 import * as Path from "path";
 import {spawn} from "child_process";
 import * as Net from "net";
+import * as Zlib from "zlib";
 import {assetRefusal} from "../plugins/assets.ts";
 import {isPrerelease, repoSlugFrom} from "./libuild.ts";
 import {bunShebangFlags, unsafeFlag} from "./shebang.ts";
@@ -33,6 +34,8 @@ export const BUILD_DIR = "build";
 export const ALL_TARGETS = ["darwin-arm64", "darwin-x64", "linux-arm64", "linux-x64"];
 
 const MANIFEST_SUFFIX = ".files.txt";
+/** build/<this>: each binary's checksum, by target/name (see archive). */
+export const BINARY_SUMS = "SHA256SUMS.binaries";
 const CODE_EXTENSIONS = new Set([".js", ".mjs", ".cjs", ".jsx", ".ts", ".mts", ".cts", ".tsx"]);
 
 interface Manifest {
@@ -244,8 +247,17 @@ export async function checkEmbeddedFiles(
   return [...files.values()].sort((a, b) => a.path.localeCompare(b.path));
 }
 
-function manifestText(files: EmbeddedFile[]): string {
-  return files.map((file) => `${file.sha256}  ${file.size}  ${file.path}${file.dependency ? "  (from a dependency)" : ""}\n`).join("");
+/**
+ * The first line of each binary's manifest: what built it, for anyone who
+ * builds it again to compare. Bun's revision, not only its version, since a
+ * canary keeps the version of the release before it.
+ */
+export function buildRecord(target: string, libuild: string, bunRevision: string, mode: string): string {
+  return `# built for ${target} by libuild ${libuild} with Bun ${bunRevision} (${mode})`;
+}
+
+function manifestText(record: string, files: EmbeddedFile[]): string {
+  return `${record}\n` + files.map((file) => `${file.sha256}  ${file.size}  ${file.path}${file.dependency ? "  (from a dependency)" : ""}\n`).join("");
 }
 
 export interface CompileOptions {
@@ -257,15 +269,9 @@ export interface CompileOptions {
    */
   bytecode?: boolean;
   /**
-   * Let the binary load .env and bunfig.toml from the directory it is run in
-   * (default false). Bun does by default, so a binary run inside a cloned
-   * repository would take that repository's environment and run the
-   * preload scripts its bunfig.toml names.
-   */
-  autoload?: boolean;
-  /**
-   * Let whoever starts the binary use BUN_BE_BUN, BUN_OPTIONS and BUN_INSPECT
-   * (default false). See BUN_CONTROL_ENV.
+   * Let whoever starts the binary use BUN_BE_BUN, BUN_OPTIONS and BUN_INSPECT,
+   * BUN_JSC_* and the certificate variables (default false). See
+   * BUN_CONTROL_ENV, REFUSED_ENV_PREFIX and DROPPED_ENV.
    */
   bunEnv?: boolean;
   /**
@@ -280,17 +286,128 @@ export interface CompileOptions {
   /**
    * With aot, let import(), require() and new Worker() load code from disk
    * at run time, as a program with plugins needs (--aot-allow-code-from-disk;
-   * default false). Bun's own AOT binary then honours BUN_OPTIONS --preload
+   * default false). Bun's own AOT binary then honors BUN_OPTIONS --preload
    * again, which the sealed runtime stops.
    */
   aotCodeFromDisk?: boolean;
   /**
-   * Leave out the Bun and Node.js APIs the program never calls (--trim, Bun
-   * 1.5 and later; default false). A removed API throws when it is called,
-   * not when the binary is built, so run the trimmed binary before
-   * shipping it.
+   * The libuild version doing the build, for the record each manifest
+   * starts with (see buildRecord). The command line passes its own.
    */
-  trim?: boolean;
+  libuild?: string;
+}
+
+/**
+ * Parts of Bun that a compiled binary leaves out on top of what --trim finds
+ * unused, by the names of Bun's trim table (src/trim/features/*.def), for
+ * --trim-without. A name Bun does not know fails the build.
+ *
+ * CrashReport: after a crash, Bun on macOS and Windows runs curl (or
+ * PowerShell) to send the report to bun.report on its own. The person running
+ * a binary never chose Bun, and only DO_NOT_TRACK in the environment before
+ * the program starts stops it. Without it the crash still prints the
+ * bun.report link, for a person to send.
+ */
+export const TRIMMED_FEATURES = ["CrashReport", "Bunfig"];
+
+/**
+ * A compiled binary is the program and nothing else: it reads no
+ * configuration from where it runs. Bun's binaries load .env and bunfig.toml
+ * from the working directory by default, so one run inside a cloned
+ * repository took that repository's environment and ran the preload scripts
+ * its bunfig.toml names. tsconfig.json and package.json are off by default
+ * in Bun 1.5, and said here so that they stay off. (Bunfig in
+ * TRIMMED_FEATURES also leaves bunfig.toml's reader out of the binary.)
+ */
+export const NO_AUTOLOAD = [
+  "--no-compile-autoload-dotenv",
+  "--no-compile-autoload-bunfig",
+  "--no-compile-autoload-tsconfig",
+  "--no-compile-autoload-package-json",
+];
+
+/**
+ * Bun hands every environment variable that begins BUN_JSC_ to
+ * JavaScriptCore as an engine option, and turns on the options JavaScriptCore
+ * keeps for its own developer shell (Config::enableRestrictedOptions). One of
+ * those, BUN_JSC_functionOverrides, names a file of function bodies to run in
+ * place of the program's own, or of the engine's built-in functions: whoever
+ * starts the binary runs code of their choosing in it, under its signature.
+ * Nobody needs these to run a program, so a compiled binary refuses to start
+ * with any of them set.
+ */
+export const REFUSED_ENV_PREFIX = "BUN_JSC_";
+
+/**
+ * Each of these makes Bun trust a certificate authority, or none, that the
+ * program never chose, so that whoever sets it can read and change the
+ * program's HTTPS. People do set NODE_EXTRA_CA_CERTS in a shell profile for
+ * a company's proxy, so the binary starts again without them rather than
+ * refusing, and trusts the system's store instead (see CA_STORE_FLAGS), where
+ * such a company puts its authority.
+ */
+export const DROPPED_ENV = ["NODE_TLS_REJECT_UNAUTHORIZED", "NODE_EXTRA_CA_CERTS", "SSL_CERT_FILE", "SSL_CERT_DIR"];
+
+/**
+ * Bun's flags for which certificates to trust. A compiled binary trusts the
+ * system's store along with Bun's own (--use-system-ca) unless its shebang
+ * names one of these.
+ */
+export const CA_STORE_FLAGS = ["--use-system-ca", "--use-bundled-ca", "--use-openssl-ca"];
+
+/**
+ * The code a compiled binary runs before anything else of the program's (see
+ * REFUSED_ENV_PREFIX and DROPPED_ENV).
+ *
+ * BUN_JSC_functionOverrides can replace any function, the engine's built-ins
+ * among them, so the guard defines no function and calls none of the
+ * engine's JavaScript before it has refused: a loop, comparisons of single
+ * characters, console.error and process.exit, none of which runs JavaScript
+ * of Bun's. It is statements, not a module: compile puts it at the top level
+ * of the bundle, where an override has no function body to match, or, with
+ * --aot, which takes no banner, in a CommonJS module the bin imports first,
+ * which --aot runs before every other module and compiles to machine code,
+ * with no source to match. (A CommonJS module without --aot is bundled into
+ * a function, which an override can replace.)
+ *
+ * process.execve starts the binary again without DROPPED_ENV in the same
+ * process. It runs Bun's own JavaScript first, which is safe only because no
+ * BUN_JSC_ option is set by then. Without execve (Windows), the binary
+ * refuses those too.
+ */
+export function envGuardSource(): string {
+  const prefix = [...REFUSED_ENV_PREFIX].map((char, i) => `name[${i}] === ${JSON.stringify(char)}`).join(" && ");
+  const dropped = DROPPED_ENV.map((name) => `name === ${JSON.stringify(name)}`).join(" || ");
+  return [
+    `// Run first by libuild compile: refuse, or start again without, the environment variables that change what this program runs or trusts.`,
+    `{`,
+    `  const libuildEnv = process.env;`,
+    `  const libuildKept = {};`,
+    `  let libuildRefused = "";`,
+    `  let libuildDropped = "";`,
+    `  for (const name in libuildEnv) {`,
+    `    if (${prefix}) libuildRefused = libuildRefused === "" ? name : libuildRefused + ", " + name;`,
+    `    else if (${dropped}) libuildDropped = libuildDropped === "" ? name : libuildDropped + ", " + name;`,
+    `    else libuildKept[name] = libuildEnv[name];`,
+    `  }`,
+    `  if (libuildRefused !== "") {`,
+    `    console.error("This program does not start with " + libuildRefused + " set: ${REFUSED_ENV_PREFIX} variables are JavaScriptCore's options, and let whoever sets them change the code it runs. Unset them and run it again.");`,
+    `    process.exit(1);`,
+    `  }`,
+    `  if (libuildDropped !== "") {`,
+    `    if (typeof process.execve !== "function") {`,
+    `      console.error("This program does not start with " + libuildDropped + " set: they change which certificates it trusts. It trusts the system's certificate store. Unset them and run it again.");`,
+    `      process.exit(1);`,
+    `    }`,
+    `    const libuildArgv = process.argv;`,
+    `    const libuildArgs = [process.execPath];`,
+    `    for (let i = 2; i < libuildArgv.length; i++) libuildArgs[i - 1] = libuildArgv[i];`,
+    `    process.execve(process.execPath, libuildArgs, libuildKept);`,
+    `    process.exit(1);`,
+    `  }`,
+    `}`,
+    ``,
+  ].join("\n");
 }
 
 /** Whether Bun version `version` ("1.5.0", "1.5.0-canary.3") is at least `minimum`. */
@@ -324,7 +441,7 @@ export const BUN_CONTROL_ENV = ["BUN_BE_BUN", "BUN_OPTIONS", "BUN_INSPECT"];
  * The runtime with each name in BUN_CONTROL_ENV sealed, and the names it
  * does not spell at all. A name can be missing because Bun no longer reads
  * that variable, which is fine, or because it reads it under a name built
- * some other way, which is not: compile tells them apart with bunHonours.
+ * some other way, which is not: compile tells them apart with bunHonors.
  */
 export function sealBunRuntime(runtime: Uint8Array): {sealed: Buffer; missing: string[]} {
   const sealed = Buffer.from(runtime);
@@ -384,15 +501,15 @@ function runProbe(binary: string, args: string[], env: Record<string, string>, c
 /**
  * Whether a binary built for this machine, from `runtime` (default: Bun's
  * own), still does what the environment variable `name` asks: whether it
- * would run someone else's code. A name this cannot test counts as honoured.
+ * would run someone else's code. A name this cannot test counts as honored.
  */
-export async function bunHonours(name: string, cwd: string, runtime?: string): Promise<boolean> {
+export async function bunHonors(name: string, cwd: string, runtime?: string): Promise<boolean> {
   const scratch = await FS.mkdtemp(Path.join(OS.tmpdir(), "libuild-probe-"));
   try {
     const source = Path.join(scratch, "probe.js");
     await FS.writeFile(source, 'console.log("probe ran");\nif (process.env.LIBUILD_PROBE_WAIT) await Bun.sleep(Number(process.env.LIBUILD_PROBE_WAIT));\n');
     const binary = Path.join(scratch, process.platform === "win32" ? "probe.exe" : "probe");
-    const args = ["build", "--compile", source, `--outfile=${Path.join(scratch, "probe")}`, "--no-compile-autoload-dotenv", "--no-compile-autoload-bunfig"];
+    const args = ["build", "--compile", source, `--outfile=${Path.join(scratch, "probe")}`, ...NO_AUTOLOAD];
     if (runtime !== undefined) args.push(`--compile-executable-path=${runtime}`);
     const built = await run("bun", args, cwd, true);
     if (built.code !== 0) throw new Error(`Could not build a probe to test ${name}:\n${built.output.trim()}`);
@@ -412,8 +529,11 @@ export async function bunHonours(name: string, cwd: string, runtime?: string): P
     }
     if (name === "BUN_INSPECT") {
       const port = await freePort();
-      const probe = runProbe(binary, [], {BUN_INSPECT: `127.0.0.1:${port}`, LIBUILD_PROBE_WAIT: "4000"}, scratch, 10000);
-      const listening = await connects(port, Date.now() + 3000);
+      // A busy machine can take seconds to start it, and "not listening" is
+      // the answer that lets a build go out unsealed, so it waits long before
+      // giving that one. A listening debugger ends the wait at once.
+      const probe = runProbe(binary, [], {BUN_INSPECT: `127.0.0.1:${port}`, LIBUILD_PROBE_WAIT: "30000"}, scratch, 40000);
+      const listening = await connects(port, Date.now() + 25000);
       probe.stop();
       await probe.done;
       return listening;
@@ -450,10 +570,8 @@ async function bunRuntime(target: string, version: string, cwd: string, scratch:
 
 export async function compile(cwd: string, targetArgs: string[] = [], all = false, options: CompileOptions = {}): Promise<void> {
   const bytecode = options.bytecode ?? true;
-  const autoload = options.autoload ?? false;
   const bunEnv = options.bunEnv ?? false;
   const aot = options.aot ?? false;
-  const trim = options.trim ?? false;
   const aotCodeFromDisk = options.aotCodeFromDisk ?? false;
   if (aotCodeFromDisk && !aot) throw new Error("--aot-allow-code-from-disk only means something with --aot.");
   const pkg = await readManifest(cwd);
@@ -499,13 +617,17 @@ export async function compile(cwd: string, targetArgs: string[] = [], all = fals
   if (bunVersion.code !== 0) {
     throw new Error("libuild compile needs Bun on PATH: https://bun.sh");
   }
-  // Bun before 1.5 ignores flags it does not know, so an --aot build would
-  // quietly be an ordinary one.
-  for (const [wanted, flag] of [[aot, "--aot"], [trim, "--trim"]] as const) {
-    if (wanted && !bunAtLeast(bunVersion.output.trim(), "1.5.0")) {
-      throw new Error(`${flag} needs Bun 1.5 or later, and this is Bun ${bunVersion.output.trim()}, which would ignore it. Upgrade Bun, or leave out ${flag}.`);
-    }
+  // Bun before 1.5 cannot leave its command line or its crash uploads out of
+  // a binary, and ignores flags it does not know, so a build would quietly be
+  // a lesser one.
+  if (!bunAtLeast(bunVersion.output.trim(), "1.5.0")) {
+    throw new Error(
+      `libuild compile needs Bun 1.5 or later, and this is Bun ${bunVersion.output.trim()}. ` +
+      `With an older Bun each binary would carry Bun's whole command line (about 67 MB) and send its crash reports to bun.report by itself. Upgrade Bun: bun upgrade.`,
+    );
   }
+  const bunRevision = (await run("bun", ["--revision"], cwd, true)).output.trim() || bunVersion.output.trim();
+  const mode = [aot ? "--aot" : bytecode ? "bytecode" : "no bytecode", ...(aotCodeFromDisk ? ["--aot-allow-code-from-disk"] : []), ...(bunEnv ? ["--allow-bun-env"] : [])].join(", ");
   const buildDir = Path.join(cwd, BUILD_DIR);
   const gitignore = await FS.readFile(Path.join(cwd, ".gitignore"), "utf-8").catch(() => null);
   if (gitignore !== null && !gitignore.split(/\r?\n/).some((line) => /^\/?build\/?$/.test(line.trim()))) {
@@ -531,18 +653,18 @@ export async function compile(cwd: string, targetArgs: string[] = [], all = fals
             // Present here but not there: what it means there cannot be tested here.
             throw new Error(
               `Bun ${version}'s runtime for ${target} does not spell ${name}, though this machine's does, so libuild cannot tell ` +
-              `whether a ${target} binary would honour it. Compile for ${target} on a ${target} machine, or with --allow-bun-env to leave all of them on.`,
+              `whether a ${target} binary would honor it. Compile for ${target} on a ${target} machine, or with --allow-bun-env to leave all of them on.`,
             );
           }
           if (checked.has(name)) continue;
           checked.add(name);
-          if (await bunHonours(name, cwd)) {
+          if (await bunHonors(name, cwd)) {
             throw new Error(
-              `Bun ${version} still honours ${name}, but its runtime does not spell it where libuild looks, so libuild cannot turn it off. ` +
+              `Bun ${version} still honors ${name}, but its runtime does not spell it where libuild looks, so libuild cannot turn it off. ` +
               `Compile with --allow-bun-env to leave all of them on, and please report it: https://github.com/bikeshaving/libuild/issues`,
             );
           }
-          console.info(`  Bun ${version} no longer honours ${name}: nothing to seal`);
+          console.info(`  Bun ${version} no longer honors ${name}: nothing to seal`);
         }
         const path = Path.join(sealedDir, target.startsWith("windows") ? `bun-${target}.exe` : `bun-${target}`);
         await FS.writeFile(path, sealed, {mode: 0o755});
@@ -574,28 +696,67 @@ export async function compile(cwd: string, targetArgs: string[] = [], all = fals
         }
       }
 
-      for (const target of targets) {
-        const outDir = Path.join(buildDir, target);
-        await FS.mkdir(outDir, {recursive: true});
-        const outFile = Path.join(outDir, bin.name);
-        const args = ["build", "--compile", `--target=bun-${target}`, bin.source, `--outfile=${outFile}`];
-        if (aot) args.push("--aot");
-        else if (bytecode) args.push("--bytecode", "--format=esm");
-        if (aotCodeFromDisk) args.push("--aot-allow-code-from-disk");
-        if (trim) args.push("--trim");
-        if (!autoload) args.push("--no-compile-autoload-dotenv", "--no-compile-autoload-bunfig");
-        if (bin.flags.length > 0) args.push(`--compile-exec-argv=${bin.flags.join(" ")}`);
-        const runtime = runtimes.get(target);
-        if (runtime !== undefined) args.push(`--compile-executable-path=${runtime}`);
-        const compiled = await run("bun", args, cwd, true);
-        if (compiled.code !== 0) {
-          throw new Error(`bun build --compile failed for ${bin.name} (${target}):\n${compiled.output.trim()}`);
+      // The environment guard (see envGuardSource) runs before the rest of
+      // the program: a banner, or with --aot, which takes none, a CommonJS
+      // module imported in place of the shebang line, in a copy of the
+      // source beside it, so that every import resolves as before and every
+      // line keeps its number. Not with --allow-bun-env, whose binaries take
+      // Bun's controls from the environment by request.
+      let entry = bin.source;
+      const guardFiles: string[] = [];
+      if (!bunEnv && aot) {
+        const {dir, name, ext} = Path.parse(bin.source);
+        const guardFile = Path.join(dir, `.${name}.libuild-guard.cjs`);
+        const copy = Path.join(dir, `.${name}.libuild${ext}`);
+        const source = await FS.readFile(bin.source, "utf-8");
+        const firstLine = source.split("\n", 1)[0];
+        const guarded = `import ${JSON.stringify(guardFile)};${firstLine.endsWith("\r") ? "\r" : ""}${source.slice(firstLine.length)}`;
+        for (const [path, text] of [[guardFile, envGuardSource()], [copy, guarded]]) {
+          await FS.writeFile(path, text, {flag: "wx"}).catch((error) => {
+            if (error?.code !== "EEXIST") throw error;
+            throw new Error(`${Path.relative(cwd, path)} is in the way: libuild compile writes it while it builds, and deletes it after. Delete it, if a build that was stopped left it there, and build again.`);
+          });
+          guardFiles.push(path);
         }
-        // What it carries is written beside it, so a release can say so.
-        await FS.writeFile(`${outFile}${MANIFEST_SUFFIX}`, manifestText(embedded));
-        const built = target.startsWith("windows") ? `${outFile}.exe` : outFile;
-        const size = await FS.stat(built).then((stat) => stat.size, () => 0);
-        console.info(`  ${Path.relative(cwd, built)}  ${(size / 1024 / 1024).toFixed(1)} MB`);
+        entry = copy;
+      }
+      // Which certificates to trust: the system's store too, where a company
+      // that inspects its HTTPS puts its authority (see DROPPED_ENV).
+      const execArgv = bin.flags.some((flag) => CA_STORE_FLAGS.includes(flag.split("=")[0]))
+        ? bin.flags
+        : [...bin.flags, "--use-system-ca"];
+
+      try {
+        for (const target of targets) {
+          const outDir = Path.join(buildDir, target);
+          await FS.mkdir(outDir, {recursive: true});
+          const outFile = Path.join(outDir, bin.name);
+          const args = ["build", "--compile", `--target=bun-${target}`, entry, `--outfile=${outFile}`];
+          if (!bunEnv && !aot) args.push(`--banner=${envGuardSource()}`);
+          if (aot) args.push("--aot");
+          else if (bytecode) args.push("--bytecode", "--format=esm");
+          if (aotCodeFromDisk) args.push("--aot-allow-code-from-disk");
+          // Whatever the program cannot reach: without --aot, Bun's command
+          // line and tools; with it, also the APIs the program never names.
+          // Not with --allow-bun-env, whose BUN_BE_BUN is that command line.
+          if (!bunEnv) args.push("--trim");
+          args.push(`--trim-without=${TRIMMED_FEATURES.join(",")}`);
+          args.push(...NO_AUTOLOAD);
+          if (execArgv.length > 0) args.push(`--compile-exec-argv=${execArgv.join(" ")}`);
+          const runtime = runtimes.get(target);
+          if (runtime !== undefined) args.push(`--compile-executable-path=${runtime}`);
+          const compiled = await run("bun", args, cwd, true);
+          if (compiled.code !== 0) {
+            throw new Error(`bun build --compile failed for ${bin.name} (${target}):\n${compiled.output.trim()}`);
+          }
+          // What it carries is written beside it, so a release can say so.
+          await FS.writeFile(`${outFile}${MANIFEST_SUFFIX}`, manifestText(buildRecord(target, options.libuild ?? "(version unknown)", bunRevision, mode), embedded));
+          const built = target.startsWith("windows") ? `${outFile}.exe` : outFile;
+          const size = await FS.stat(built).then((stat) => stat.size, () => 0);
+          console.info(`  ${Path.relative(cwd, built)}  ${(size / 1024 / 1024).toFixed(1)} MB`);
+        }
+      } finally {
+        for (const path of guardFiles) await FS.rm(path, {force: true});
       }
     }
   } finally {
@@ -606,6 +767,64 @@ export async function compile(cwd: string, targetArgs: string[] = [], all = fals
 // -----------------------------------------------------------------------------
 // archive
 // -----------------------------------------------------------------------------
+
+/**
+ * The time each archive gives its files: SOURCE_DATE_EPOCH if set
+ * (reproducible-builds.org), else the commit being built, else 1970. Never
+ * the time of the build, so that two builds of a commit pack the same.
+ */
+async function archiveTime(cwd: string): Promise<number> {
+  const epoch = process.env.SOURCE_DATE_EPOCH;
+  if (epoch !== undefined && /^\d+$/.test(epoch)) return Number(epoch);
+  const committed = await run("git", ["log", "-1", "--format=%ct"], cwd, true).catch(() => ({code: 1, output: ""}));
+  return committed.code === 0 && /^\d+$/.test(committed.output.trim()) ? Number(committed.output.trim()) : 0;
+}
+
+/**
+ * A tar (ustar) of `files`, all executable, owned by 0:0 with no owner names,
+ * dated `mtime`, in the order given: the same files always make the same
+ * bytes, wherever they are packed. libuild writes it itself because each
+ * tar records the packer's own owner, times and format (and GNU tar, the
+ * one Git puts on a Windows PATH, reads "C:\..." as a host called C).
+ */
+export function tarball(files: Array<{name: string; data: Uint8Array}>, mtime: number): Buffer {
+  const octal = (value: number, width: number) => value.toString(8).padStart(width - 1, "0") + "\0";
+  const blocks: Buffer[] = [];
+  for (const file of files) {
+    if (Buffer.byteLength(file.name) > 100) throw new Error(`${file.name}: a name in a tar has at most 100 bytes`);
+    const header = Buffer.alloc(512);
+    header.write(file.name, 0);
+    header.write(octal(0o755, 8), 100);
+    header.write(octal(0, 8), 108);
+    header.write(octal(0, 8), 116);
+    header.write(octal(file.data.length, 12), 124);
+    header.write(octal(mtime, 12), 136);
+    header.write(" ".repeat(8), 148);
+    header.write("0", 156);
+    header.write("ustar\0" + "00", 257);
+    let sum = 0;
+    for (const byte of header) sum += byte;
+    header.write(octal(sum, 7) + " ", 148);
+    blocks.push(header, Buffer.from(file.data), Buffer.alloc((512 - (file.data.length % 512)) % 512));
+  }
+  // Two empty blocks end it, and tar's usual 10 KiB records round it out.
+  blocks.push(Buffer.alloc(1024));
+  const length = blocks.reduce((total, block) => total + block.length, 0);
+  blocks.push(Buffer.alloc((10240 - (length % 10240)) % 10240));
+  return Buffer.concat(blocks);
+}
+
+/**
+ * `data` gzipped with no time or name in its header. The compressed bytes
+ * still depend on the zlib that makes them (Node's and Bun's differ), which
+ * is why the binaries' own checksums are written too (see archive).
+ */
+export function gzip(data: Uint8Array): Buffer {
+  const compressed = Zlib.gzipSync(data, {level: 9});
+  compressed.writeUInt32LE(0, 4);
+  compressed[9] = 255;
+  return compressed;
+}
 
 async function writeChecksums(buildDir: string): Promise<string[]> {
   const archives = (await FS.readdir(buildDir)).filter((name) => name.endsWith(".tar.gz")).sort();
@@ -623,6 +842,8 @@ export async function archive(cwd: string): Promise<void> {
   const entries = await FS.readdir(buildDir, {withFileTypes: true}).catch(() => []);
   const targetDirs = entries.filter((entry) => entry.isDirectory()).map((entry) => entry.name).sort();
 
+  const mtime = await archiveTime(cwd);
+  const binarySums: string[] = [];
   let made = 0;
   for (const target of targetDirs) {
     const dir = Path.join(buildDir, target);
@@ -634,12 +855,13 @@ export async function archive(cwd: string): Promise<void> {
     if (binaries.length === 0) continue;
 
     const base = `${unscopedName(pkg.name)}-${pkg.version}-${target}`;
-    // Named relative to build/: GNU tar, the one Git puts on a Windows PATH,
-    // reads "C:\..." as a file on a host called C.
-    const tarred = await run("tar", ["-czf", `${base}.tar.gz`, "-C", target, ...binaries], buildDir, true);
-    if (tarred.code !== 0) {
-      throw new Error(`tar failed for ${target}:\n${tarred.output.trim()}`);
+    const files = [];
+    for (const name of binaries) {
+      const data = await FS.readFile(Path.join(dir, name));
+      files.push({name, data});
+      binarySums.push(`${Crypto.createHash("sha256").update(data).digest("hex")}  ${target}/${name}`);
     }
+    await FS.writeFile(Path.join(buildDir, `${base}.tar.gz`), gzip(tarball(files, mtime)));
     let manifest = "";
     for (const name of names.filter((name) => name.endsWith(MANIFEST_SUFFIX))) {
       manifest += await FS.readFile(Path.join(dir, name), "utf-8");
@@ -655,6 +877,11 @@ export async function archive(cwd: string): Promise<void> {
   }
   await writeChecksums(buildDir);
   console.info(`  ${BUILD_DIR}/SHA256SUMS`);
+  // The binaries themselves, which a build of the same commit with the same
+  // Bun and libuild makes again byte for byte on any machine; the archives'
+  // compression need not.
+  await FS.writeFile(Path.join(buildDir, BINARY_SUMS), binarySums.map((line) => `${line}\n`).join(""));
+  console.info(`  ${BUILD_DIR}/${BINARY_SUMS}`);
 }
 
 // -----------------------------------------------------------------------------

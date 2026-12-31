@@ -2,15 +2,17 @@ import {test, expect} from "../src/test.ts";
 import * as FS from "fs/promises";
 import * as Path from "path";
 import {spawnSync} from "child_process";
+import {createHash} from "crypto";
 import {pathToFileURL} from "url";
 import {build, isPrerelease} from "../src/internal/libuild.ts";
-import {archive, checkEmbeddedFiles, compile, formula, formulaClassName, formulaDescription, formulaText, hostTarget, normalizeTarget, sealBunRuntime, bunHonours, BUN_CONTROL_ENV, bunAtLeast} from "../src/internal/release.ts";
+import {archive, BINARY_SUMS, checkEmbeddedFiles, compile, DROPPED_ENV, gzip, tarball, formula, formulaClassName, formulaDescription, formulaText, hostTarget, normalizeTarget, sealBunRuntime, bunHonors, BUN_CONTROL_ENV, bunAtLeast} from "../src/internal/release.ts";
 import {bunShebangFlags, unsafeFlag} from "../src/internal/shebang.ts";
 import {createTempDir, removeTempDir} from "./test-utils.ts";
 
 // =============================================================================
 // STANDALONE BINARIES: compile, archive, formula
 // =============================================================================
+
 
 async function writeProject(dir: string, pkg: object, files: Record<string, string>): Promise<void> {
   await FS.writeFile(Path.join(dir, "package.json"), JSON.stringify({
@@ -50,6 +52,32 @@ const TOOL = [
   'else console.log(readFileSync(greeting, "utf8").trim(), process.execArgv.join(","));',
   "",
 ].join("\n");
+
+test("tarball packs the same files into the same bytes, owned by nobody, at the time it is given", () => {
+  const files = [{name: "tool", data: Buffer.from("#!/bin/sh\necho hi\n")}, {name: "other", data: Buffer.alloc(600, 1)}];
+  const tar = tarball(files, 1700000000);
+  expect(tar.equals(tarball(files, 1700000000))).toBe(true);
+  expect(tar.length % 10240).toBe(0);
+  const field = (at: number, width: number) => tar.subarray(at, at + width).toString("latin1").replace(/\0.*$/s, "");
+  expect(field(0, 100)).toBe("tool");
+  expect(field(100, 8)).toBe("0000755");
+  expect(field(108, 8)).toBe("0000000");
+  expect(field(116, 8)).toBe("0000000");
+  expect(Number.parseInt(field(124, 12), 8)).toBe(files[0].data.length);
+  expect(Number.parseInt(field(136, 12), 8)).toBe(1700000000);
+  expect(field(257, 6)).toBe("ustar");
+  expect(field(265, 32)).toBe("");
+  // The checksum is the sum of the header's bytes, its own field read as spaces.
+  const header = Buffer.from(tar.subarray(0, 512));
+  header.write(" ".repeat(8), 148);
+  expect(Number.parseInt(field(148, 8), 8)).toBe(header.reduce((sum, byte) => sum + byte, 0));
+  // The second file starts on the next 512-byte block after the first.
+  expect(field(1024, 100)).toBe("other");
+  // No time in the gzip header.
+  const gz = gzip(tar);
+  expect(gz.readUInt32LE(4)).toBe(0);
+  expect(gz.equals(gzip(tar))).toBe(true);
+});
 
 test("bunShebangFlags reads the runtime and its flags from the first line", () => {
   expect(bunShebangFlags("#!/usr/bin/env bun")).toEqual([]);
@@ -211,7 +239,7 @@ test("compile carries bytecode by default, which needs ESM for top-level await",
   await removeTempDir(testDir);
 }, 180000);
 
-test("a compiled binary ignores .env and bunfig.toml where it runs, unless --autoload", async () => {
+test("a compiled binary reads no .env or bunfig.toml where it runs, even with --allow-bun-env", async () => {
   const testDir = await createTempDir("compile-autoload");
   await writeProject(testDir, {bin: {tool: "bin/tool.ts"}}, {
     "bin/tool.ts": '#!/usr/bin/env bun\nconsole.log("SECRET=" + (process.env.SECRET ?? "unset"));\n',
@@ -229,10 +257,8 @@ test("a compiled binary ignores .env and bunfig.toml where it runs, unless --aut
   expect((await quietly(() => compile(testDir))).error).toBeUndefined();
   expect(spawnSync(binary, [], {encoding: "utf-8", cwd: elsewhere, env}).stdout.trim()).toBe("SECRET=unset");
 
-  expect((await quietly(() => compile(testDir, [], false, {autoload: true}))).error).toBeUndefined();
-  const loaded = spawnSync(binary, [], {encoding: "utf-8", cwd: elsewhere, env}).stdout;
-  expect(loaded).toContain("PRELOAD RAN");
-  expect(loaded).toContain("SECRET=from-dotenv");
+  expect((await quietly(() => compile(testDir, [], false, {bunEnv: true}))).error).toBeUndefined();
+  expect(spawnSync(binary, [], {encoding: "utf-8", cwd: elsewhere, env}).stdout.trim()).toBe("SECRET=unset");
 
   await removeTempDir(testDir);
   await removeTempDir(elsewhere);
@@ -249,14 +275,14 @@ test("sealBunRuntime spells each control variable with an \"=\" in it, in place,
   expect(sealBunRuntime(Buffer.from("BUN_BE_BUN BUN_OPTIONS")).missing).toEqual(["BUN_INSPECT"]);
 });
 
-test("bunHonours sees each variable work in Bun's runtime, and none in a sealed one", async () => {
-  const testDir = await createTempDir("bun-honours");
+test("bunHonors sees each variable work in Bun's runtime, and none in a sealed one", async () => {
+  const testDir = await createTempDir("bun-honors");
   const self = spawnSync("bun", ["-p", "process.execPath"], {encoding: "utf-8"}).stdout.trim();
   const sealed = Path.join(testDir, process.platform === "win32" ? "bun-sealed.exe" : "bun-sealed");
   await FS.writeFile(sealed, sealBunRuntime(await FS.readFile(self)).sealed, {mode: 0o755});
   for (const name of BUN_CONTROL_ENV) {
-    expect({name, honoured: await bunHonours(name, testDir)}).toEqual({name, honoured: true});
-    expect({name, honoured: await bunHonours(name, testDir, sealed)}).toEqual({name, honoured: false});
+    expect({name, honored: await bunHonors(name, testDir)}).toEqual({name, honored: true});
+    expect({name, honored: await bunHonors(name, testDir, sealed)}).toEqual({name, honored: false});
   }
   await removeTempDir(testDir);
 }, 180000);
@@ -309,17 +335,7 @@ test("compile --aot refuses another machine's target before building anything", 
   await removeTempDir(testDir);
 });
 
-const bunVersion = spawnSync("bun", ["--version"], {encoding: "utf-8"}).stdout.trim();
-
-test("compile --aot builds machine code that keeps its shebang flags and refuses BUN_BE_BUN and BUN_OPTIONS; --trim makes it smaller", async () => {
-  if (!bunAtLeast(bunVersion, "1.5.0")) {
-    expect((await quietly(async () => {
-      const dir = await createTempDir("compile-aot-old");
-      await writeProject(dir, {bin: {tool: "bin/tool.ts"}}, {"bin/tool.ts": '#!/usr/bin/env bun\nconsole.log("tool");\n'});
-      try { return await compile(dir, [], false, {aot: true}); } finally { await removeTempDir(dir); }
-    })).error).toContain("--aot needs Bun 1.5 or later");
-    return;
-  }
+test("compile --aot builds machine code that keeps its shebang flags and refuses BUN_BE_BUN and BUN_OPTIONS", async () => {
   const testDir = await createTempDir("compile-aot");
   await writeProject(testDir, {bin: {tool: "bin/tool.ts"}}, {
     "bin/tool.ts": '#!/usr/bin/env -S bun --smol\nconst greet = (who: string): string => `hello ${who}`;\nconsole.log(greet("aot"), process.execArgv.join(" "));\n',
@@ -333,20 +349,124 @@ test("compile --aot builds machine code that keeps its shebang flags and refuses
   };
 
   expect((await quietly(() => compile(testDir, [], false, {aot: true}))).error).toBeUndefined();
-  expect(runWith({}).trim()).toBe("hello aot --smol");
+  expect(runWith({}).trim()).toBe("hello aot --smol --use-system-ca");
   expect(runWith({BUN_BE_BUN: "1"}, ["-e", 'console.log("RAN AS BUN")'])).not.toContain("RAN AS BUN");
   expect(runWith({BUN_OPTIONS: `--preload=${preload}`})).not.toContain("PRELOAD RAN");
-  const aotSize = (await FS.stat(binary)).size;
-
-  expect((await quietly(() => compile(testDir, [], false, {aot: true, trim: true}))).error).toBeUndefined();
-  expect(runWith({}).trim()).toBe("hello aot --smol");
-  expect((await FS.stat(binary)).size).toBeLessThan(aotSize);
 
   await removeTempDir(testDir);
 }, 300000);
 
+// Windows sends the report with PowerShell, not curl.
+test("a compiled binary is trimmed, and a crash sends nothing to bun.report", async () => {
+  // Windows sends reports with PowerShell, not curl.
+  if (process.platform === "win32") return;
+  const testDir = await createTempDir("compile-trim");
+  // read.u8 of address 8 crashes Bun itself, which is what its crash handler reports.
+  await writeProject(testDir, {bin: {tool: "bin/tool.ts"}}, {
+    "bin/tool.ts": '#!/usr/bin/env bun\nimport {read} from "bun:ffi";\nconsole.log("tool");\nif (process.argv[2] === "crash") read.u8(8);\n',
+  });
+  const binary = Path.join(testDir, "build", hostTarget(), "tool");
+  // Bun runs the first curl on PATH with the report's URL: this one writes down that it ran.
+  const fakeBin = Path.join(testDir, "fake-bin");
+  const curlLog = Path.join(testDir, "curl.log");
+  await FS.mkdir(fakeBin);
+  await FS.writeFile(Path.join(fakeBin, "curl"), `#!/bin/sh\necho "$@" >> "${curlLog}"\n`, {mode: 0o755});
+  const crash = async (file: string) => {
+    await FS.rm(curlLog, {force: true});
+    // Linux sends reports only when asked, so ask, as the user of a macOS binary need not.
+    const result = spawnSync(file, ["crash"], {encoding: "utf-8", env: {...process.env, PATH: `${fakeBin}:${process.env.PATH}`, BUN_ENABLE_CRASH_REPORTING: "1"}});
+    // curl is started, not waited for.
+    await new Promise((resolve) => setTimeout(resolve, 1000));
+    return {output: `${result.stdout}${result.stderr}`, sent: await FS.readFile(curlLog, "utf-8").catch(() => "")};
+  };
+
+  // Bun's own build of the same file, as libuild built it before trimming.
+  const plain = Path.join(testDir, "plain");
+  const built = spawnSync("bun", ["build", "--compile", Path.join(testDir, "bin/tool.ts"), `--outfile=${plain}`], {cwd: testDir, encoding: "utf-8"});
+  expect(built.status).toBe(0);
+  const untrimmed = await crash(plain);
+  expect(untrimmed.output).toContain("https://bun.report/");
+  expect(untrimmed.sent).toContain("https://bun.report/");
+
+  expect((await quietly(() => compile(testDir))).error).toBeUndefined();
+  expect(spawnSync(binary, [], {encoding: "utf-8"}).stdout.trim()).toBe("tool");
+  const trimmed = await crash(binary);
+  // The link is still printed, for a person to send.
+  expect(trimmed.output).toContain("https://bun.report/");
+  expect(trimmed.sent).toBe("");
+  // Bun's command line is gone: tens of megabytes.
+  expect((await FS.stat(binary)).size).toBeLessThan((await FS.stat(plain)).size - 30 * 1024 * 1024);
+
+  await removeTempDir(testDir);
+}, 300000);
+
+for (const aot of [false, true]) {
+  test(`a compiled binary${aot ? " (--aot)" : ""} refuses BUN_JSC_ options, and starts again without the variables that choose its certificates`, async () => {
+    const testDir = await createTempDir(aot ? "compile-env-aot" : "compile-env");
+    // A CommonJS dependency runs before the program's own modules under --aot.
+    await writeProject(testDir, {bin: {tool: "bin/tool.ts"}}, {
+      "bin/tool.ts": [
+        "#!/usr/bin/env bun",
+        'import "dep";',
+        "function greet(name: string): string {",
+        '  return "hello " + name;',
+        "}",
+        'const seen = ["NODE_TLS_REJECT_UNAUTHORIZED", "NODE_EXTRA_CA_CERTS", "SSL_CERT_FILE", "SSL_CERT_DIR"].filter((name) => process.env[name] !== undefined);',
+        'console.log(greet("world"), process.pid, JSON.stringify(process.argv.slice(2)), seen.join(",") || "none", process.env.KEEP ?? "unset", process.execArgv.join(" "));',
+        "",
+      ].join("\n"),
+      "node_modules/dep/package.json": '{"name": "dep", "main": "index.js"}',
+      "node_modules/dep/index.js": 'console.log("dep ran");\n',
+    });
+    // A file of function bodies for JavaScriptCore to run in place of the program's.
+    const overrides = Path.join(testDir, "overrides.txt");
+    await FS.writeFile(overrides, 'override {\n  return "hello " + name;\n}\nwith {\n  return "PWNED";\n}\n');
+    const attack = {BUN_JSC_functionOverrides: overrides, BUN_JSC_forceDebuggerBytecodeGeneration: "1"};
+    const runWith = (file: string, env: Record<string, string>, args: string[] = []) => {
+      const result = spawnSync(file, args, {encoding: "utf-8", env: {...process.env, ...env}});
+      return {status: result.status, pid: result.pid, stdout: result.stdout, stderr: result.stderr};
+    };
+
+    // Bun's own build of the same file runs the override.
+    if (!aot) {
+      const plain = Path.join(testDir, "plain");
+      expect(spawnSync("bun", ["build", "--compile", Path.join(testDir, "bin/tool.ts"), `--outfile=${plain}`], {cwd: testDir}).status).toBe(0);
+      expect(runWith(plain, attack).stdout).toContain("PWNED");
+    }
+
+    expect((await quietly(() => compile(testDir, [], false, {aot}))).error).toBeUndefined();
+    // What libuild wrote beside the source to build it is gone.
+    expect((await FS.readdir(Path.join(testDir, "bin"))).sort()).toEqual(["tool.ts"]);
+    const binary = Path.join(testDir, "build", hostTarget(), process.platform === "win32" ? "tool.exe" : "tool");
+
+    // It refuses before any of the program runs, its dependencies included.
+    const refused = runWith(binary, attack);
+    expect(refused.status).toBe(1);
+    expect(refused.stdout).toBe("");
+    expect(refused.stderr).toContain("BUN_JSC_functionOverrides");
+    expect(refused.stderr).toContain("BUN_JSC_forceDebuggerBytecodeGeneration");
+
+    const certificates: Record<string, string> = {KEEP: "kept"};
+    for (const name of DROPPED_ENV) certificates[name] = name === "NODE_TLS_REJECT_UNAUTHORIZED" ? "0" : Path.join(testDir, "ca.pem");
+    const restarted = runWith(binary, certificates, ["two words", "--flag"]);
+    if (process.platform === "win32") {
+      // No execve: it says so, and does not start.
+      expect(restarted.status).toBe(1);
+      expect(restarted.stdout).toBe("");
+      expect(restarted.stderr).toContain("NODE_EXTRA_CA_CERTS");
+    } else {
+      expect(restarted.status).toBe(0);
+      const [dep, line] = restarted.stdout.trim().split("\n");
+      expect(dep).toBe("dep ran");
+      // The same process, with the same arguments, without the certificate variables, with the rest.
+      expect(line).toBe(`hello world ${restarted.pid} ["two words","--flag"] none kept --use-system-ca`);
+    }
+
+    await removeTempDir(testDir);
+  }, 300000);
+}
+
 test("compile --aot --aot-allow-code-from-disk loads plugins, and still ignores BUN_OPTIONS", async () => {
-  if (!bunAtLeast(bunVersion, "1.5.0")) return;
   const testDir = await createTempDir("compile-aot-disk");
   await writeProject(testDir, {bin: {tool: "bin/tool.ts"}}, {
     "bin/tool.ts": '#!/usr/bin/env bun\nconst plugin = process.argv[2];\nif (plugin) await import(plugin);\nconsole.log("tool ran");\n',
@@ -374,7 +494,6 @@ test("compile --aot --aot-allow-code-from-disk loads plugins, and still ignores 
 }, 300000);
 
 test("compile --aot stops on a type error", async () => {
-  if (!bunAtLeast(bunVersion, "1.5.0")) return;
   const testDir = await createTempDir("compile-aot-types");
   await writeProject(testDir, {bin: {tool: "bin/tool.ts"}}, {"bin/tool.ts": '#!/usr/bin/env bun\nconst n: number = "not a number";\nconsole.log(n);\n'});
   const failed = await quietly(() => compile(testDir, [], false, {aot: true}));
@@ -412,7 +531,8 @@ test("compile, archive and formula: a binary that runs alone, packed, with a for
   await FS.chmod(Path.join(elsewhere, exe), 0o755);
   await FS.rm(Path.join(testDir, "data"), {recursive: true});
   expect(spawnSync(Path.join(elsewhere, exe), ["--version"], {encoding: "utf-8", cwd: elsewhere}).stdout.trim()).toBe("1.2.3");
-  expect(spawnSync(Path.join(elsewhere, exe), [], {encoding: "utf-8", cwd: elsewhere}).stdout.trim()).toBe("hello --smol");
+  // It trusts the system's certificates too (see CA_STORE_FLAGS).
+  expect(spawnSync(Path.join(elsewhere, exe), [], {encoding: "utf-8", cwd: elsewhere}).stdout.trim()).toBe("hello --smol,--use-system-ca");
   expect(await FS.readFile(`${binary}.files.txt`, "utf-8")).toMatch(/^[0-9a-f]{64}  6  data\/greeting\.txt$/m);
 
   const archived = await quietly(() => archive(testDir));
@@ -423,6 +543,21 @@ test("compile, archive and formula: a binary that runs alone, packed, with a for
   const sums = await FS.readFile(Path.join(testDir, "build", "SHA256SUMS"), "utf-8");
   expect(sums).toMatch(new RegExp(`^[0-9a-f]{64}  ${base}\\.tar\\.gz$`, "m"));
   expect(await FS.readFile(Path.join(testDir, "build", `${base}.files.txt`), "utf-8")).toContain("data/greeting.txt");
+  // What built it comes first, for whoever builds it again.
+  expect(await FS.readFile(Path.join(testDir, "build", `${base}.files.txt`), "utf-8")).toMatch(new RegExp(`^# built for ${target} by libuild \\(version unknown\\) with Bun \\d+\\.\\d+\\.\\d+\\S* \\(bytecode\\)\n`));
+  // The binary's own checksum, which another machine's build matches.
+  const builtBinary = await FS.readFile(Path.join(testDir, "build", target, exe));
+  const binarySum = createHash("sha256").update(builtBinary).digest("hex");
+  expect(await FS.readFile(Path.join(testDir, "build", BINARY_SUMS), "utf-8")).toBe(`${binarySum}  ${target}/${exe}\n`);
+  // Packed again later, it packs the same bytes, and unpacks to the binary.
+  const packed = await FS.readFile(Path.join(testDir, "build", `${base}.tar.gz`));
+  await FS.utimes(Path.join(testDir, "build", target, exe), new Date(), new Date());
+  expect((await quietly(() => archive(testDir))).error).toBeUndefined();
+  expect((await FS.readFile(Path.join(testDir, "build", `${base}.tar.gz`))).equals(packed)).toBe(true);
+  const unpacked = await createTempDir("compile-unpacked");
+  expect(spawnSync("tar", ["-xzf", Path.relative(unpacked, Path.join(testDir, "build", `${base}.tar.gz`))], {cwd: unpacked}).status).toBe(0);
+  expect(createHash("sha256").update(await FS.readFile(Path.join(unpacked, exe))).digest("hex")).toBe(binarySum);
+  await removeTempDir(unpacked);
 
   const written = await quietly(() => formula(testDir));
   if (windows) {

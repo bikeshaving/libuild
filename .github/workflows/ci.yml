@@ -46,6 +46,62 @@ jobs:
 
       - run: bun run test:all
 
+  # A release's binaries can be checked by building them again: the same
+  # commit, Bun and libuild make the same bytes on any machine, for every
+  # target. Here each kind of machine builds all of them, and they must match.
+  # (The archives' compression is the zlib's own, so only the binaries are
+  # compared; see SHA256SUMS.binaries.)
+  reproducible:
+    name: reproducible binaries (built on ${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    defaults:
+      run:
+        shell: bash
+        working-directory: test/fixtures/release-app
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: oven-sh/setup-bun@v2
+
+      - run: bun install
+        working-directory: .
+
+      - run: bun --revision
+
+      - run: bun ../../../src/cli.ts compile darwin-arm64 darwin-x64 linux-arm64 linux-x64 windows-x64
+
+      - run: bun ../../../src/cli.ts archive
+
+      - run: cat build/SHA256SUMS.binaries
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: binaries-${{ matrix.os }}
+          retention-days: 1
+          path: test/fixtures/release-app/build/SHA256SUMS.binaries
+
+  reproducible-compare:
+    name: the same binaries from every machine
+    needs: reproducible
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: binaries-*
+
+      - name: Every machine's binaries match
+        run: |
+          set -e
+          first=""
+          for sums in binaries-*/SHA256SUMS.binaries; do
+            echo "== $sums"; cat "$sums"
+            if [ -z "$first" ]; then first="$sums"; elif ! diff "$first" "$sums"; then echo "$sums differs from $first"; exit 1; fi
+          done
+
   # What a Homebrew user or a GitHub release download actually gets: binaries
   # compiled on ONE machine for every target. The suite only ever runs the
   # binary for the machine it is on, so a binary built on macOS for Linux, an

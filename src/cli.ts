@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-import { Command } from "commander";
+import { Command, Option } from "commander";
 import * as FS from "fs/promises";
 import * as Path from "path";
 import { build, publish, stage } from "./internal/libuild.ts";
@@ -164,24 +164,23 @@ program
   .argument("[targets...]", "Targets such as darwin-arm64 or linux-x64 (default: this machine)")
   .option("--all", "Compile for darwin and linux, arm64 and x64")
   .option("--no-bytecode", "Leave out the ahead-of-time bytecode (smaller, slower to start)")
-  .option("--autoload", "Let the binary load .env and bunfig.toml from the directory it runs in")
-  .option("--allow-bun-env", "Let whoever runs the binary use BUN_BE_BUN, BUN_OPTIONS and BUN_INSPECT, which run code of theirs in it")
+  .option("--allow-bun-env", "Let whoever runs the binary use BUN_BE_BUN, BUN_OPTIONS, BUN_INSPECT and BUN_JSC_*, which run code of theirs in it, and choose its certificates")
   .option("--aot", "Compile to machine code ahead of time (Bun 1.5+): no JIT, no JIT entitlements, this machine's target only")
   .option("--aot-allow-code-from-disk", "With --aot, let import(), require() and new Worker() load code from disk at run time, for plugins")
-  .option("--trim", "Leave out the Bun and Node.js APIs the program never calls (Bun 1.5+)")
-  .action((targets: string[], options: { all?: boolean; bytecode?: boolean; autoload?: boolean; allowBunEnv?: boolean; aot?: boolean; aotAllowCodeFromDisk?: boolean; trim?: boolean }) =>
+  // Every binary is trimmed now; the flag stays so that scripts written for 0.2.39 still run.
+  .addOption(new Option("--trim").hideHelp())
+  .action((targets: string[], options: { all?: boolean; bytecode?: boolean; allowBunEnv?: boolean; aot?: boolean; aotAllowCodeFromDisk?: boolean }) =>
     reported(() => compile(process.cwd(), targets ?? [], options.all || false, {
       bytecode: options.bytecode !== false,
-      autoload: options.autoload === true,
       bunEnv: options.allowBunEnv === true,
       aot: options.aot === true,
       aotCodeFromDisk: options.aotAllowCodeFromDisk === true,
-      trim: options.trim === true,
+      libuild: program.version(),
     }))());
 
 program
   .command("archive")
-  .description("Pack the binaries in build/<target>/ into build/<name>-<version>-<target>.tar.gz with checksums")
+  .description("Pack the binaries in build/<target>/ into build/<name>-<version>-<target>.tar.gz, with checksums of the archives and of the binaries")
   .action(reported(() => archive(process.cwd())));
 
 program
