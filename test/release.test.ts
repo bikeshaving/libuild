@@ -683,12 +683,13 @@ test("compile, archive and formula: a binary that runs alone, packed, with a for
   expect(await FS.readFile(Path.join(testDir, "build", `${base}.files.txt`), "utf-8")).toContain("data/greeting.txt");
   // What built it comes first, for whoever builds it again.
   expect(await FS.readFile(Path.join(testDir, "build", `${base}.files.txt`), "utf-8")).toMatch(new RegExp(`^# built for ${target} by libuild \\(version unknown\\) with Bun \\d+\\.\\d+\\.\\d+\\S* \\(bytecode\\), from Bun's runtime: (sha256 [0-9a-f]{64}, as released|unchecked: a canary has no published checksums)\n`));
-  // The binary's own checksum, which another machine's build matches: as
-  // if unsigned, which is the plain checksum of anything but a Mach-O.
+  // The binary's own checksum, which another machine's build matches:
+  // comparableBytes, which for a binary built for its own Linux is the
+  // binary as it is (a Mach-O leaves out its signature, a PE its checksum).
   const builtBinary = await FS.readFile(Path.join(testDir, "build", target, exe));
   const builtSum = createHash("sha256").update(builtBinary).digest("hex");
   const binarySum = binarySha256(builtBinary);
-  if (process.platform !== "darwin") expect(binarySum).toBe(builtSum);
+  if (process.platform === "linux") expect(binarySum).toBe(builtSum);
   expect(await FS.readFile(Path.join(testDir, "build", BINARY_SUMS), "utf-8")).toBe(`${binarySum}  ${target}/${exe}\n`);
   // Packed again later, it packs the same bytes, and unpacks to the binary.
   const packed = await FS.readFile(Path.join(testDir, "build", `${base}.tar.gz`));
