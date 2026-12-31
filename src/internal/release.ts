@@ -908,14 +908,38 @@ export function unsignedBytes(binary: Buffer): Buffer {
   return end < copy.length ? copy.subarray(0, end) : copy;
 }
 
-/** The checksum SHA256SUMS.binaries gives a binary: of its unsignedBytes. */
-export const binarySha256 = (binary: Buffer): string => Crypto.createHash("sha256").update(unsignedBytes(binary)).digest("hex");
+/** The end of the module graph Bun puts in each compiled binary; its flags are the 4 bytes before it. */
+const BUN_GRAPH_TRAILER = Buffer.from("\n---- Bun! ----\n");
+/** Bun's flag for bytecode built on another platform (StandaloneModuleGraph's CROSS_COMPILED_BYTECODE). */
+const CROSS_COMPILED_BYTECODE = 1 << 10;
+
+/**
+ * A binary's bytes as any machine builds them: unsignedBytes, without the
+ * mark Bun sets in the module graph's flags when the bytecode was written on
+ * another platform (CROSS_COMPILED_BYTECODE), which only analytics and crash
+ * reports read. A binary built on its own platform and one built anywhere
+ * else differ in that bit and nothing more (CI found one byte between a
+ * linux-x64 binary built on Linux and one built on macOS).
+ */
+export function comparableBytes(binary: Buffer): Buffer {
+  const bytes = unsignedBytes(binary);
+  const at = bytes.lastIndexOf(BUN_GRAPH_TRAILER);
+  if (at < 4) return bytes;
+  const flags = bytes.readUInt32LE(at - 4);
+  if ((flags & CROSS_COMPILED_BYTECODE) === 0) return bytes;
+  const copy = bytes === binary ? Buffer.from(bytes) : bytes;
+  copy.writeUInt32LE(flags & ~CROSS_COMPILED_BYTECODE, at - 4);
+  return copy;
+}
+
+/** The checksum SHA256SUMS.binaries gives a binary: of its comparableBytes. */
+export const binarySha256 = (binary: Buffer): string => Crypto.createHash("sha256").update(comparableBytes(binary)).digest("hex");
 
 /**
  * Checks each binary, signed or not, against a release: against the
  * checksums in `sums` (a SHA256SUMS.binaries), or with `repo`, against what
  * that repository's workflows attested (gh attestation verify, on the
- * binary's unsignedBytes). Throws for the first that does not match.
+ * binary's comparableBytes). Throws for the first that does not match.
  */
 export async function verify(files: string[], options: {repo?: string; sums?: string}): Promise<void> {
   if (files.length === 0) throw new Error("Name the binaries to check.");
@@ -929,11 +953,11 @@ export async function verify(files: string[], options: {repo?: string; sums?: st
     }),
   );
   for (const file of files) {
-    const bytes = unsignedBytes(await FS.readFile(file));
+    const bytes = comparableBytes(await FS.readFile(file));
     const sum = Crypto.createHash("sha256").update(bytes).digest("hex");
     if (listed !== null) {
       const name = listed.get(sum);
-      if (name === undefined) throw new Error(`${file} (sha256 ${sum} unsigned) is not any binary ${options.sums} lists.`);
+      if (name === undefined) throw new Error(`${file} (sha256 ${sum} as compared) is not any binary ${options.sums} lists.`);
       console.info(`  ${file}: ${name}, sha256 ${sum}`);
       continue;
     }
@@ -943,7 +967,7 @@ export async function verify(files: string[], options: {repo?: string; sums?: st
       await FS.writeFile(unsigned, bytes);
       const checked = await run("gh", ["attestation", "verify", unsigned, "--repo", options.repo!], process.cwd(), true);
       if (checked.code !== 0) {
-        throw new Error(`${file} (sha256 ${sum} unsigned) is not attested by ${options.repo}:\n${checked.output.trim()}`);
+        throw new Error(`${file} (sha256 ${sum} as compared) is not attested by ${options.repo}:\n${checked.output.trim()}`);
       }
       console.info(`  ${file}: attested by ${options.repo}, sha256 ${sum}`);
     } finally {
@@ -1063,8 +1087,9 @@ export async function archive(cwd: string): Promise<void> {
   console.info(`  ${BUILD_DIR}/SHA256SUMS`);
   // The binaries themselves, which a build of the same commit with the same
   // Bun and libuild makes again byte for byte on any machine; the archives'
-  // compression need not. A macOS binary's, as if unsigned (unsignedBytes),
-  // so that the one signed for release is checked against these too.
+  // compression need not. Each as comparableBytes: a macOS binary as if
+  // unsigned, so that the one signed for release checks against these too,
+  // and without Bun's mark of where the bytecode was written.
   await FS.writeFile(Path.join(buildDir, BINARY_SUMS), binarySums.map((line) => `${line}\n`).join(""));
   console.info(`  ${BUILD_DIR}/${BINARY_SUMS}`);
 }

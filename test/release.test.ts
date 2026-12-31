@@ -5,7 +5,7 @@ import {spawnSync} from "child_process";
 import {createHash} from "crypto";
 import {pathToFileURL} from "url";
 import {build, isPrerelease} from "../src/internal/libuild.ts";
-import {archive, BINARY_SUMS, binarySha256, releasedBunRuntime, unsignedBytes, unzipFile, verify, checkEmbeddedFiles, compile, DROPPED_ENV, gzip, tarball, formula, formulaClassName, formulaDescription, formulaText, hostTarget, normalizeTarget, sealBunRuntime, bunHonors, BUN_CONTROL_ENV, bunAtLeast} from "../src/internal/release.ts";
+import {archive, BINARY_SUMS, binarySha256, comparableBytes, releasedBunRuntime, unsignedBytes, unzipFile, verify, checkEmbeddedFiles, compile, DROPPED_ENV, gzip, tarball, formula, formulaClassName, formulaDescription, formulaText, hostTarget, normalizeTarget, sealBunRuntime, bunHonors, BUN_CONTROL_ENV, bunAtLeast} from "../src/internal/release.ts";
 import {bunShebangFlags, unsafeFlag} from "../src/internal/shebang.ts";
 import {createTempDir, removeTempDir} from "./test-utils.ts";
 
@@ -174,6 +174,23 @@ test("unsignedBytes gives a Mach-O the same bytes however it was signed, and lea
   expect(binarySha256(changed)).not.toBe(binarySha256(adhoc));
   const elf = Buffer.from("\x7fELF and the rest");
   expect(unsignedBytes(elf)).toBe(elf);
+});
+
+test("comparableBytes leaves out Bun's mark of bytecode written on another platform, and nothing else", () => {
+  // Bun's module graph ends with its flags and a trailer; bit 10 marks cross-compiled bytecode.
+  const graph = (flags: number) => {
+    const flagBytes = Buffer.alloc(4);
+    flagBytes.writeUInt32LE(flags);
+    return Buffer.concat([Buffer.from("\x7fELF the runtime, the program "), flagBytes, Buffer.from("\n---- Bun! ----\n"), Buffer.from("after")]);
+  };
+  const native = graph(0xbff);
+  const cross = graph(0xbff | (1 << 10));
+  expect(binarySha256(cross)).toBe(binarySha256(native));
+  expect(comparableBytes(native)).toBe(native);
+  // The input is not changed.
+  expect(cross.equals(graph(0xbff | (1 << 10)))).toBe(true);
+  // Any other flag still counts.
+  expect(binarySha256(graph(0xbfe))).not.toBe(binarySha256(native));
 });
 
 test("bunShebangFlags reads the runtime and its flags from the first line", () => {
