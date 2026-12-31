@@ -303,16 +303,18 @@ Packs what is in `build/<target>/` as `build/<name>-<version>-<target>.tar.gz` a
 Checks binaries against a release, signed or not:
 - `--repo <owner/name>` asks GitHub whether that repository's workflows attested the binary (`gh attestation verify`); `--sums <path>` checks it against a `SHA256SUMS.binaries` instead. An archive or any other file can be checked with `--repo` too.
 - A binary is checked as any machine builds it. Bun marks bytecode written on another platform (a flag its crash reports read, and nothing else), so a binary built on its own platform differs from one cross-compiled in that one bit, which the check leaves out. A Windows binary is checked without its header checksum, which covers every byte, and without an Authenticode signature. And a macOS binary is checked as if unsigned: every byte before its signature, with the fields signing rewrites set to zero. Bun's own ad-hoc signature, `codesign -s -`, and a Developer ID signature with a timestamp, the hardened runtime and entitlements all give the same bytes, so the binary someone signed and notarized on a Mac checks against the one CI built and attested, and against one anyone builds again. (Check a binary as it was released: `codesign --remove-signature` changes more than the signature.)
-- To attest the binaries in a release workflow, attest the checksums along with the archives:
+- To attest the binaries in a release workflow, attest both checksum files, one step each (the action takes one kind of subject at a time):
 
   ```yaml
   - uses: actions/attest-build-provenance@v2
     with:
-      subject-path: build/*.tar.gz
+      subject-checksums: build/SHA256SUMS
+  - uses: actions/attest-build-provenance@v2
+    with:
       subject-checksums: build/SHA256SUMS.binaries
   ```
 
-  Then `libuild verify ./riposte --repo owner/riposte` checks a downloaded binary, or one built again from the tag.
+  Then `libuild verify ./riposte --repo owner/riposte` checks a downloaded binary, or one built again from the tag. A workflow that builds the macOS targets too, even on Linux, attests the binaries a Mac then signs and notarizes: the signed ones check against them.
 
 ### `libuild formula`
 Writes `build/<name>.rb`, a Homebrew formula for the archives in `build/`:
