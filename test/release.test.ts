@@ -5,7 +5,7 @@ import {spawnSync} from "child_process";
 import {createHash} from "crypto";
 import {pathToFileURL} from "url";
 import {build, isPrerelease} from "../src/internal/libuild.ts";
-import {archive, BINARY_SUMS, releasedBunRuntime, unzipFile, checkEmbeddedFiles, compile, DROPPED_ENV, gzip, tarball, formula, formulaClassName, formulaDescription, formulaText, hostTarget, normalizeTarget, sealBunRuntime, bunHonors, BUN_CONTROL_ENV, bunAtLeast} from "../src/internal/release.ts";
+import {archive, BINARY_SUMS, binarySha256, releasedBunRuntime, unsignedBytes, unzipFile, verify, checkEmbeddedFiles, compile, DROPPED_ENV, gzip, tarball, formula, formulaClassName, formulaDescription, formulaText, hostTarget, normalizeTarget, sealBunRuntime, bunHonors, BUN_CONTROL_ENV, bunAtLeast} from "../src/internal/release.ts";
 import {bunShebangFlags, unsafeFlag} from "../src/internal/shebang.ts";
 import {createTempDir, removeTempDir} from "./test-utils.ts";
 
@@ -140,6 +140,41 @@ test("compile builds from Bun's released runtime, checked, and replaces a kept c
   expect(createHash("sha256").update(await FS.readFile(again!.path)).digest("hex")).toBe(first!.sha256);
   await removeTempDir(cache);
 }, 300000);
+
+test("unsignedBytes gives a Mach-O the same bytes however it was signed, and leaves anything else alone", () => {
+  // A 64-bit Mach-O: a header, __LINKEDIT, LC_CODE_SIGNATURE, the program, then the signature.
+  const machO = (signature: Buffer, linkeditSize: number) => {
+    const header = Buffer.alloc(32);
+    header.writeUInt32LE(0xfeedfacf, 0);
+    header.writeUInt32LE(2, 16);
+    header.writeUInt32LE(72 + 16, 20);
+    const linkedit = Buffer.alloc(72);
+    linkedit.writeUInt32LE(0x19, 0);
+    linkedit.writeUInt32LE(72, 4);
+    linkedit.write("__LINKEDIT", 8);
+    linkedit.writeBigUInt64LE(BigInt(linkeditSize), 32);
+    linkedit.writeBigUInt64LE(BigInt(linkeditSize), 48);
+    const program = Buffer.from("the program itself");
+    const codeSignature = Buffer.alloc(16);
+    codeSignature.writeUInt32LE(0x1d, 0);
+    codeSignature.writeUInt32LE(16, 4);
+    codeSignature.writeUInt32LE(32 + 72 + 16 + program.length, 8);
+    codeSignature.writeUInt32LE(signature.length, 12);
+    return Buffer.concat([header, linkedit, codeSignature, program, signature]);
+  };
+  const adhoc = machO(Buffer.from("ad-hoc signature"), 4096);
+  const developerID = machO(Buffer.from("a longer Developer ID signature, with a timestamp"), 8192);
+  expect(adhoc.equals(developerID)).toBe(false);
+  expect(unsignedBytes(adhoc).equals(unsignedBytes(developerID))).toBe(true);
+  expect(unsignedBytes(adhoc).toString("latin1")).not.toContain("signature");
+  expect(binarySha256(adhoc)).toBe(binarySha256(developerID));
+  // A change to the program is still a change.
+  const changed = Buffer.from(adhoc);
+  changed.write("THE", 32 + 72 + 16);
+  expect(binarySha256(changed)).not.toBe(binarySha256(adhoc));
+  const elf = Buffer.from("\x7fELF and the rest");
+  expect(unsignedBytes(elf)).toBe(elf);
+});
 
 test("bunShebangFlags reads the runtime and its flags from the first line", () => {
   expect(bunShebangFlags("#!/usr/bin/env bun")).toEqual([]);
@@ -607,9 +642,12 @@ test("compile, archive and formula: a binary that runs alone, packed, with a for
   expect(await FS.readFile(Path.join(testDir, "build", `${base}.files.txt`), "utf-8")).toContain("data/greeting.txt");
   // What built it comes first, for whoever builds it again.
   expect(await FS.readFile(Path.join(testDir, "build", `${base}.files.txt`), "utf-8")).toMatch(new RegExp(`^# built for ${target} by libuild \\(version unknown\\) with Bun \\d+\\.\\d+\\.\\d+\\S* \\(bytecode\\), from Bun's runtime: (sha256 [0-9a-f]{64}, as released|unchecked: a canary has no published checksums)\n`));
-  // The binary's own checksum, which another machine's build matches.
+  // The binary's own checksum, which another machine's build matches: as
+  // if unsigned, which is the plain checksum of anything but a Mach-O.
   const builtBinary = await FS.readFile(Path.join(testDir, "build", target, exe));
-  const binarySum = createHash("sha256").update(builtBinary).digest("hex");
+  const builtSum = createHash("sha256").update(builtBinary).digest("hex");
+  const binarySum = binarySha256(builtBinary);
+  if (process.platform !== "darwin") expect(binarySum).toBe(builtSum);
   expect(await FS.readFile(Path.join(testDir, "build", BINARY_SUMS), "utf-8")).toBe(`${binarySum}  ${target}/${exe}\n`);
   // Packed again later, it packs the same bytes, and unpacks to the binary.
   const packed = await FS.readFile(Path.join(testDir, "build", `${base}.tar.gz`));
@@ -618,8 +656,20 @@ test("compile, archive and formula: a binary that runs alone, packed, with a for
   expect((await FS.readFile(Path.join(testDir, "build", `${base}.tar.gz`))).equals(packed)).toBe(true);
   const unpacked = await createTempDir("compile-unpacked");
   expect(spawnSync("tar", ["-xzf", Path.relative(unpacked, Path.join(testDir, "build", `${base}.tar.gz`))], {cwd: unpacked}).status).toBe(0);
-  expect(createHash("sha256").update(await FS.readFile(Path.join(unpacked, exe))).digest("hex")).toBe(binarySum);
+  expect(createHash("sha256").update(await FS.readFile(Path.join(unpacked, exe))).digest("hex")).toBe(builtSum);
   await removeTempDir(unpacked);
+  // A macOS binary signed again, as it is for release, is still the binary listed.
+  const listedSums = Path.join(testDir, "build", BINARY_SUMS);
+  if (process.platform === "darwin") {
+    const signed = Path.join(testDir, `${exe}-signed`);
+    await FS.copyFile(Path.join(testDir, "build", target, exe), signed);
+    expect(spawnSync("codesign", ["--force", "--options", "runtime", "--identifier", "org.example.release-test", "--sign", "-", signed]).status).toBe(0);
+    expect(createHash("sha256").update(await FS.readFile(signed)).digest("hex")).not.toBe(builtSum);
+    expect((await quietly(() => verify([signed], {sums: listedSums}))).error).toBeUndefined();
+    await FS.rm(signed);
+  }
+  expect((await quietly(() => verify([Path.join(testDir, "build", target, exe)], {sums: listedSums}))).error).toBeUndefined();
+  expect((await quietly(() => verify([Path.join(testDir, "package.json")], {sums: listedSums}))).error).toContain("is not any binary");
 
   const written = await quietly(() => formula(testDir));
   if (windows) {

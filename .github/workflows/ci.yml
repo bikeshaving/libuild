@@ -84,6 +84,15 @@ jobs:
           retention-days: 1
           path: test/fixtures/release-app/build/SHA256SUMS.binaries
 
+      # The binaries too, to compare byte by byte when the checksums differ.
+      - uses: actions/upload-artifact@v4
+        with:
+          name: built-${{ matrix.os }}
+          retention-days: 1
+          path: |
+            test/fixtures/release-app/build/darwin-arm64/lbcheck
+            test/fixtures/release-app/build/linux-x64/lbcheck
+
   reproducible-compare:
     name: the same binaries from every machine
     needs: reproducible

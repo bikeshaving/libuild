@@ -296,8 +296,23 @@ Compiles each bin into a standalone binary with `bun build --compile`. It needs 
 Packs what is in `build/<target>/` as `build/<name>-<version>-<target>.tar.gz` and writes `build/SHA256SUMS`, the archives' checksums, and `build/SHA256SUMS.binaries`, the binaries':
 - Run it after signing, on the machine that signed: the checksums are of the files as they are then.
 - It never compiles, and it packs whatever binaries are there, including ones another tool made.
-- The binaries are reproducible: the same commit built with the same Bun and libuild makes the same bytes on any machine, for every target (CI builds them on Linux, macOS and Windows and compares). `build/SHA256SUMS.binaries` lists each binary's checksum, and each binary's `.files.txt` starts with what built it (`# built for linux-x64 by libuild 0.2.41 with Bun 1.5.0+9749a871a (bytecode)`), so anyone can build a release again and compare. Signing changes the bytes, so compare before signing, or with the signature removed.
+- The binaries are reproducible: the same commit built with the same Bun and libuild makes the same bytes on any machine, for every target (CI builds them on Linux, macOS and Windows and compares). `build/SHA256SUMS.binaries` lists each binary's checksum (a macOS binary's as if unsigned: see `libuild verify`), and each binary's `.files.txt` starts with what built it (`# built for linux-x64 by libuild 0.2.41 with Bun 1.5.0+9749a871a (bytecode), from Bun's runtime: sha256 3233…, as released`), so anyone can build a release again and compare. A signed macOS binary checks against these too: see `libuild verify`.
 - An archive packs the same files into the same bytes every time: libuild writes the tar itself, with every file executable, owned by 0:0 and dated `SOURCE_DATE_EPOCH`, or the commit's time without it, and no time in the gzip header. The compressed bytes still depend on the zlib that made them (Node's and Bun's differ), which is why the binaries' own checksums are what to compare.
+
+### `libuild verify <binaries...>`
+Checks binaries against a release, signed or not:
+- `--repo <owner/name>` asks GitHub whether that repository's workflows attested the binary (`gh attestation verify`); `--sums <path>` checks it against a `SHA256SUMS.binaries` instead. An archive or any other file can be checked with `--repo` too.
+- A macOS binary is checked as if unsigned: every byte before its signature, with the fields signing rewrites set to zero. Bun's own ad-hoc signature, `codesign -s -`, and a Developer ID signature with a timestamp, the hardened runtime and entitlements all give the same bytes, so the binary someone signed and notarized on a Mac checks against the one CI built and attested, and against one anyone builds again. (Check a binary as it was released: `codesign --remove-signature` changes more than the signature.)
+- To attest the binaries in a release workflow, attest the checksums along with the archives:
+
+  ```yaml
+  - uses: actions/attest-build-provenance@v2
+    with:
+      subject-path: build/*.tar.gz
+      subject-checksums: build/SHA256SUMS.binaries
+  ```
+
+  Then `libuild verify ./riposte --repo owner/riposte` checks a downloaded binary, or one built again from the tag.
 
 ### `libuild formula`
 Writes `build/<name>.rb`, a Homebrew formula for the archives in `build/`:

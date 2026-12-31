@@ -4,7 +4,7 @@ import * as FS from "fs/promises";
 import * as Path from "path";
 import { build, publish, stage } from "./internal/libuild.ts";
 import { resolveTestTargets, runTests, type Platform } from "./internal/test-runner.ts";
-import { archive, compile, formula } from "./internal/release.ts";
+import { archive, compile, formula, verify } from "./internal/release.ts";
 
 // =============================================================================
 // Publish argument validation
@@ -182,6 +182,14 @@ program
   .command("archive")
   .description("Pack the binaries in build/<target>/ into build/<name>-<version>-<target>.tar.gz, with checksums of the archives and of the binaries")
   .action(reported(() => archive(process.cwd())));
+
+program
+  .command("verify")
+  .description("Check binaries, signed or not, against a release: its attestations (--repo) or its SHA256SUMS.binaries (--sums)")
+  .argument("<binaries...>", "The binaries to check")
+  .option("--repo <owner/name>", "The repository whose workflows attested the release (uses gh attestation verify)")
+  .option("--sums <path>", "A SHA256SUMS.binaries to check against")
+  .action((files: string[], options: { repo?: string; sums?: string }) => reported(() => verify(files, options))());
 
 program
   .command("formula")

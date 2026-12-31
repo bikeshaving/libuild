@@ -874,6 +874,85 @@ export async function compile(cwd: string, targetArgs: string[] = [], all = fals
 // -----------------------------------------------------------------------------
 
 /**
+ * A binary's bytes as they were before anyone signed it, so that a macOS
+ * binary signed with a Developer ID, which changes its bytes, can be checked
+ * against the same binary built anywhere else. For a 64-bit Mach-O with a
+ * code signature: every byte before the signature, with the fields signing
+ * rewrites set to zero (LC_CODE_SIGNATURE's offset and size, and
+ * __LINKEDIT's sizes). Bun's own ad-hoc signature, codesign's, and a
+ * Developer ID signature with a timestamp, the hardened runtime and
+ * entitlements all give the same bytes. Anything else is returned as it is.
+ */
+export function unsignedBytes(binary: Buffer): Buffer {
+  if (binary.length < 32 || binary.readUInt32LE(0) !== 0xfeedfacf) return binary;
+  const copy = Buffer.from(binary);
+  const commands = copy.readUInt32LE(16);
+  let at = 32;
+  let end = copy.length;
+  for (let i = 0; i < commands && at + 8 <= copy.length; i++) {
+    const command = copy.readUInt32LE(at);
+    const size = copy.readUInt32LE(at + 4);
+    if (size < 8) break;
+    // LC_CODE_SIGNATURE: the signature, from dataoff to the end.
+    if (command === 0x1d) {
+      end = copy.readUInt32LE(at + 8);
+      copy.fill(0, at + 8, at + 16);
+    }
+    // LC_SEGMENT_64 __LINKEDIT, which holds the signature: its vmsize and filesize.
+    if (command === 0x19 && copy.subarray(at + 8, at + 24).toString("latin1").replace(/\0+$/, "") === "__LINKEDIT") {
+      copy.fill(0, at + 32, at + 40);
+      copy.fill(0, at + 48, at + 56);
+    }
+    at += size;
+  }
+  return end < copy.length ? copy.subarray(0, end) : copy;
+}
+
+/** The checksum SHA256SUMS.binaries gives a binary: of its unsignedBytes. */
+export const binarySha256 = (binary: Buffer): string => Crypto.createHash("sha256").update(unsignedBytes(binary)).digest("hex");
+
+/**
+ * Checks each binary, signed or not, against a release: against the
+ * checksums in `sums` (a SHA256SUMS.binaries), or with `repo`, against what
+ * that repository's workflows attested (gh attestation verify, on the
+ * binary's unsignedBytes). Throws for the first that does not match.
+ */
+export async function verify(files: string[], options: {repo?: string; sums?: string}): Promise<void> {
+  if (files.length === 0) throw new Error("Name the binaries to check.");
+  if ((options.repo === undefined) === (options.sums === undefined)) {
+    throw new Error("Check against a repository's attestations (--repo owner/name) or a SHA256SUMS.binaries (--sums path), one of them.");
+  }
+  const listed = options.sums === undefined ? null : new Map(
+    (await FS.readFile(options.sums, "utf-8")).split(/\r?\n/).filter(Boolean).map((line) => {
+      const [sum, ...name] = line.split("  ");
+      return [sum, name.join("  ")] as const;
+    }),
+  );
+  for (const file of files) {
+    const bytes = unsignedBytes(await FS.readFile(file));
+    const sum = Crypto.createHash("sha256").update(bytes).digest("hex");
+    if (listed !== null) {
+      const name = listed.get(sum);
+      if (name === undefined) throw new Error(`${file} (sha256 ${sum} unsigned) is not any binary ${options.sums} lists.`);
+      console.info(`  ${file}: ${name}, sha256 ${sum}`);
+      continue;
+    }
+    const scratch = await FS.mkdtemp(Path.join(OS.tmpdir(), "libuild-verify-"));
+    try {
+      const unsigned = Path.join(scratch, Path.basename(file));
+      await FS.writeFile(unsigned, bytes);
+      const checked = await run("gh", ["attestation", "verify", unsigned, "--repo", options.repo!], process.cwd(), true);
+      if (checked.code !== 0) {
+        throw new Error(`${file} (sha256 ${sum} unsigned) is not attested by ${options.repo}:\n${checked.output.trim()}`);
+      }
+      console.info(`  ${file}: attested by ${options.repo}, sha256 ${sum}`);
+    } finally {
+      await FS.rm(scratch, {recursive: true, force: true});
+    }
+  }
+}
+
+/**
  * The time each archive gives its files: SOURCE_DATE_EPOCH if set
  * (reproducible-builds.org), else the commit being built, else 1970. Never
  * the time of the build, so that two builds of a commit pack the same.
@@ -964,7 +1043,7 @@ export async function archive(cwd: string): Promise<void> {
     for (const name of binaries) {
       const data = await FS.readFile(Path.join(dir, name));
       files.push({name, data});
-      binarySums.push(`${Crypto.createHash("sha256").update(data).digest("hex")}  ${target}/${name}`);
+      binarySums.push(`${binarySha256(data)}  ${target}/${name}`);
     }
     await FS.writeFile(Path.join(buildDir, `${base}.tar.gz`), gzip(tarball(files, mtime)));
     let manifest = "";
@@ -984,7 +1063,8 @@ export async function archive(cwd: string): Promise<void> {
   console.info(`  ${BUILD_DIR}/SHA256SUMS`);
   // The binaries themselves, which a build of the same commit with the same
   // Bun and libuild makes again byte for byte on any machine; the archives'
-  // compression need not.
+  // compression need not. A macOS binary's, as if unsigned (unsignedBytes),
+  // so that the one signed for release is checked against these too.
   await FS.writeFile(Path.join(buildDir, BINARY_SUMS), binarySums.map((line) => `${line}\n`).join(""));
   console.info(`  ${BUILD_DIR}/${BINARY_SUMS}`);
 }
