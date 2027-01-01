@@ -2,10 +2,10 @@ import {test, expect} from "../src/test.ts";
 import * as FS from "fs/promises";
 import * as Path from "path";
 import {spawnSync} from "child_process";
-import {createHash} from "crypto";
+import {createHash, generateKeyPairSync} from "crypto";
 import {pathToFileURL} from "url";
 import {build, isPrerelease} from "../src/internal/libuild.ts";
-import {archive, BINARY_SUMS, binarySha256, comparableBytes, releasedBunRuntime, unsignedBytes, unzipFile, verify, checkEmbeddedFiles, compile, DROPPED_ENV, gzip, tarball, formula, formulaClassName, formulaDescription, formulaText, hostTarget, normalizeTarget, sealBunRuntime, bunHonors, BUN_CONTROL_ENV, bunAtLeast} from "../src/internal/release.ts";
+import {archive, BINARY_SUMS, BUN_RELEASE_FINGERPRINT, BUN_RELEASE_KEY, openpgpFingerprint, openpgpSignedText, binarySha256, comparableBytes, releasedBunRuntime, unsignedBytes, unzipFile, verify, checkEmbeddedFiles, compile, DROPPED_ENV, gzip, tarball, formula, formulaClassName, formulaDescription, formulaText, hostTarget, normalizeTarget, sealBunRuntime, bunHonors, BUN_CONTROL_ENV, bunAtLeast} from "../src/internal/release.ts";
 import {bunShebangFlags, unsafeFlag} from "../src/internal/shebang.ts";
 import {createTempDir, removeTempDir} from "./test-utils.ts";
 
@@ -120,6 +120,38 @@ test("unzipFile reads a stored file and a deflated one, and nothing else", async
   expect(unzipFile(zip, (name) => name === "a/readme")?.toString()).toBe("hi");
   expect(unzipFile(zip, (name) => name === "a/other")).toBe(null);
   expect(() => unzipFile(Buffer.from("not a zip at all, just text"), () => true)).toThrow("not a zip");
+});
+
+test("the pinned key is the one Bun's signing script names", () => {
+  expect(openpgpFingerprint(BUN_RELEASE_KEY)).toBe(BUN_RELEASE_FINGERPRINT);
+});
+
+test("openpgpSignedText checks Bun's signed checksums, and refuses them changed or with another key", async () => {
+  // Bun 1.5.0's SHASUMS256.txt and its .asc, as gpg --clearsign made it.
+  const fixture = (name: string) => FS.readFile(new URL(`./fixtures/${name}`, import.meta.url), "utf-8");
+  const asc = await fixture("bun-v1.5.0-SHASUMS256.txt.asc");
+  const sums = await fixture("bun-v1.5.0-SHASUMS256.txt");
+  expect(openpgpSignedText(asc)).toBe(sums);
+  expect(openpgpSignedText(asc)).toContain("f194c2c97c18cf3b1e55b5be86bcc6f31d8fb614e196da266986df44027e6e67  bun-darwin-aarch64.zip");
+  // What the signature leaves out: line endings, and spaces at the ends of lines.
+  expect(openpgpSignedText(asc.replace(/\n/g, "\r\n"))).toBe(sums);
+  expect(openpgpSignedText(asc.replace("bun-darwin-aarch64.zip\n", "bun-darwin-aarch64.zip  \t\n"))).toBe(sums);
+
+  // A checksum changed, a file renamed, a line added: refused.
+  expect(() => openpgpSignedText(asc.replace("f194c2c97c18", "f194c2c97c19"))).toThrow("no signature in it checks");
+  expect(() => openpgpSignedText(asc.replace("  bun-darwin-aarch64.zip", "  bun-darwin-x64.zip"))).toThrow("no signature in it checks");
+  expect(() => openpgpSignedText(asc.replace("bun-darwin-aarch64.zip\n", `bun-darwin-aarch64.zip\n${"0".repeat(64)}  evil.zip\n`))).toThrow("no signature in it checks");
+  // The signature changed.
+  const signature = asc.indexOf("\n", asc.indexOf("-----BEGIN PGP SIGNATURE-----") + 31) + 1;
+  const flipped = asc.slice(0, signature + 60) + (asc[signature + 60] === "A" ? "B" : "A") + asc.slice(signature + 61);
+  expect(() => openpgpSignedText(flipped)).toThrow();
+
+  // Another Ed25519 key: the same message does not check.
+  const {publicKey} = generateKeyPairSync("ed25519");
+  const x = Buffer.from(publicKey.export({format: "jwk"}).x!, "base64url");
+  const other = Buffer.concat([Buffer.from("0463d1901616092b06010401da470f01010740", "hex"), x]).toString("hex");
+  expect(() => openpgpSignedText(asc, other)).toThrow("no signature in it checks");
+  expect(() => openpgpSignedText("just text")).toThrow("not a cleartext-signed message");
 });
 
 test("compile builds from Bun's released runtime, checked, and replaces a kept copy that was changed", async () => {
@@ -682,7 +714,7 @@ test("compile, archive and formula: a binary that runs alone, packed, with a for
   expect(sums).toMatch(new RegExp(`^[0-9a-f]{64}  ${base}\\.tar\\.gz$`, "m"));
   expect(await FS.readFile(Path.join(testDir, "build", `${base}.files.txt`), "utf-8")).toContain("data/greeting.txt");
   // What built it comes first, for whoever builds it again.
-  expect(await FS.readFile(Path.join(testDir, "build", `${base}.files.txt`), "utf-8")).toMatch(new RegExp(`^# built for ${target} by libuild \\(version unknown\\) with Bun \\d+\\.\\d+\\.\\d+\\S* \\(bytecode\\), from Bun's runtime: (sha256 [0-9a-f]{64}, as released|unchecked: a canary has no published checksums)\n`));
+  expect(await FS.readFile(Path.join(testDir, "build", `${base}.files.txt`), "utf-8")).toMatch(new RegExp(`^# built for ${target} by libuild \\(version unknown\\) with Bun \\d+\\.\\d+\\.\\d+\\S* \\(bytecode\\), from Bun's runtime: (sha256 [0-9a-f]{64}, in checksums signed by Bun's release key|unchecked: a canary has no published checksums)\n`));
   // The binary's own checksum, which another machine's build matches:
   // comparableBytes, which for a binary built for its own Linux is the
   // binary as it is (a Mach-O leaves out its signature, a PE its checksum).

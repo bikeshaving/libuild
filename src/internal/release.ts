@@ -594,9 +594,122 @@ async function download(url: string): Promise<Buffer> {
 const sha256Of = (data: Uint8Array): string => Crypto.createHash("sha256").update(data).digest("hex");
 
 /**
+ * Bun's release key, Robobun <robobun@oven.sh>, which signs each release's
+ * SHASUMS256.txt: its OpenPGP public-key packet, as github.com/robobun.gpg
+ * and keys.openpgp.org give it, and its fingerprint, as Bun's signing script
+ * (packages/bun-release/scripts/upload-assets.ts) names it.
+ */
+export const BUN_RELEASE_KEY = "0463d1901616092b06010401da470f01010740929a40a9a5e5d119113b3e8d7ddbe5c1877652e5157c72e4d8d35823311d9d3f";
+export const BUN_RELEASE_FINGERPRINT = "F3DCC08A8572C0749B3E18888EAB4D40A7B22B59";
+
+/** A v4 OpenPGP public key's fingerprint, from its packet. */
+export function openpgpFingerprint(packetHex: string): string {
+  const body = Buffer.from(packetHex, "hex");
+  const header = Buffer.from([0x99, body.length >> 8, body.length & 0xff]);
+  return Crypto.createHash("sha1").update(header).update(body).digest("hex").toUpperCase();
+}
+
+/** The OpenPGP packets in `data`, as [tag, body]. */
+function openpgpPackets(data: Buffer): Array<[number, Buffer]> {
+  const packets: Array<[number, Buffer]> = [];
+  let at = 0;
+  while (at < data.length) {
+    const header = data[at++];
+    if (!(header & 0x80)) throw new Error("not an OpenPGP packet");
+    let tag: number;
+    let length: number;
+    if (header & 0x40) {
+      tag = header & 0x3f;
+      const first = data[at++];
+      if (first < 192) length = first;
+      else if (first < 224) length = ((first - 192) << 8) + data[at++] + 192;
+      else if (first === 255) length = data.readUInt32BE(at), at += 4;
+      else throw new Error("an OpenPGP packet of partial lengths, which a signature never is");
+    } else {
+      tag = (header >> 2) & 0x0f;
+      const type = header & 3;
+      if (type === 0) length = data[at++];
+      else if (type === 1) length = data.readUInt16BE(at), at += 2;
+      else if (type === 2) length = data.readUInt32BE(at), at += 4;
+      else throw new Error("an OpenPGP packet of no stated length");
+    }
+    if (at + length > data.length) throw new Error("a truncated OpenPGP packet");
+    packets.push([tag, data.subarray(at, at + length)]);
+    at += length;
+  }
+  return packets;
+}
+
+/** An OpenPGP multiprecision integer at `at`, as [bytes, where the next field starts]. */
+function openpgpMPI(data: Buffer, at: number): [Buffer, number] {
+  const bytes = (data.readUInt16BE(at) + 7) >> 3;
+  return [data.subarray(at + 2, at + 2 + bytes), at + 2 + bytes];
+}
+
+const ED25519_OID = "2b06010401da470f01";
+const OPENPGP_HASHES: Record<number, string> = {8: "sha256", 9: "sha384", 10: "sha512", 11: "sha224"};
+
+/**
+ * The text of an OpenPGP cleartext-signed message (RFC 9580, section 7),
+ * once a signature in it checks with the Ed25519 key `keyHex` (a v4
+ * public-key packet); otherwise it throws. Just what Bun's signed checksums
+ * need: a v4 signature of canonical text by an EdDSA key, the kind
+ * `gpg --clearsign` makes with Bun's release key.
+ */
+export function openpgpSignedText(message: string, keyHex: string = BUN_RELEASE_KEY): string {
+  const key = Buffer.from(keyHex, "hex");
+  if (key[0] !== 4 || key[5] !== 22 || key.subarray(7, 7 + key[6]).toString("hex") !== ED25519_OID) {
+    throw new Error("not a v4 Ed25519 OpenPGP key");
+  }
+  const [point] = openpgpMPI(key, 7 + key[6]);
+  if (point.length !== 33 || point[0] !== 0x40) throw new Error("not a v4 Ed25519 OpenPGP key");
+  const publicKey = Crypto.createPublicKey({key: {kty: "OKP", crv: "Ed25519", x: point.subarray(1).toString("base64url")}, format: "jwk"});
+
+  const lines = message.split(/\r?\n/);
+  let at = lines.indexOf("-----BEGIN PGP SIGNED MESSAGE-----");
+  if (at < 0) throw new Error("not a cleartext-signed message");
+  while (lines[++at] !== "") {
+    if (at >= lines.length) throw new Error("a signed message with no text");
+  }
+  const start = at + 1;
+  const end = lines.indexOf("-----BEGIN PGP SIGNATURE-----", start);
+  if (end < 0) throw new Error("a signed message with no signature");
+  // Dash-escaped lines, unescaped; each signed without trailing spaces or
+  // tabs, lines ending in CRLF, the last line's ending not signed.
+  const text = lines.slice(start, end).map((line) => (line.startsWith("- ") ? line.slice(2) : line).replace(/[ \t]+$/, ""));
+  const signed = Buffer.from(text.join("\r\n"), "utf-8");
+
+  const armorEnd = lines.indexOf("-----END PGP SIGNATURE-----", end);
+  if (armorEnd < 0) throw new Error("a signature with no end");
+  let armor = end + 1;
+  while (armor < armorEnd && lines[armor] !== "") armor++;
+  const base64 = lines.slice(armor + 1, armorEnd).filter((line) => !line.startsWith("=")).join("");
+
+  for (const [tag, body] of openpgpPackets(Buffer.from(base64, "base64"))) {
+    if (tag !== 2 || body[0] !== 4 || body[1] !== 0x01 || body[2] !== 22) continue;
+    const hash = OPENPGP_HASHES[body[3]];
+    if (hash === undefined) continue;
+    const hashedEnd = 6 + body.readUInt16BE(4);
+    const hashed = body.subarray(0, hashedEnd);
+    const unhashedEnd = hashedEnd + 2 + body.readUInt16BE(hashedEnd);
+    const [r, afterR] = openpgpMPI(body, unhashedEnd + 2);
+    const [s] = openpgpMPI(body, afterR);
+    if (r.length > 32 || s.length > 32) continue;
+    const trailer = Buffer.alloc(6);
+    trailer.writeUInt8(4, 0);
+    trailer.writeUInt8(0xff, 1);
+    trailer.writeUInt32BE(hashed.length, 2);
+    const digest = Crypto.createHash(hash).update(signed).update(hashed).update(trailer).digest();
+    const signature = Buffer.concat([Buffer.alloc(32 - r.length), r, Buffer.alloc(32 - s.length), s]);
+    if (Crypto.verify(null, digest, publicKey, signature)) return text.join("\n");
+  }
+  throw new Error("no signature in it checks with the key");
+}
+
+/**
  * Bun's runtime for `target` as Bun released it, checked, and where it is
  * kept: the release's zip, checked against the SHASUMS256.txt published
- * with it, unzipped once into Bun's cache (libuild-runtimes/) and checked
+ * with it, once its signature checks with Bun's release key, unzipped once into Bun's cache (libuild-runtimes/) and checked
  * against that zip's runtime each time it is used. compile builds from
  * this, for this machine's target too, not from whatever runtime is at
  * hand, so that a binary is built from the bytes Bun published, however Bun
@@ -614,12 +727,20 @@ export async function releasedBunRuntime(target: string, version: string, cwd: s
   }
 
   const release = `${BUN_RELEASES}/bun-v${version}`;
-  const sums = (await download(`${release}/SHASUMS256.txt`)).toString("utf-8");
-  const listed = sums.split(/\r?\n/).find((line) => line.trim().endsWith(`  ${name}.zip`))?.split(/\s+/)[0];
-  if (listed === undefined) throw new Error(`Bun ${version}'s SHASUMS256.txt lists no ${name}.zip, so libuild cannot check its runtime for ${target}.`);
+  let sums: string;
+  try {
+    sums = openpgpSignedText((await download(`${release}/SHASUMS256.txt.asc`)).toString("utf-8"));
+  } catch (error) {
+    throw new Error(
+      `Bun ${version}'s SHASUMS256.txt.asc does not check with Bun's release key (${BUN_RELEASE_FINGERPRINT}): ${(error as Error).message}. ` +
+      `Nothing was built from Bun's runtime.`,
+    );
+  }
+  const listed = sums.split("\n").find((line) => line.trim().endsWith(`  ${name}.zip`))?.split(/\s+/)[0];
+  if (listed === undefined) throw new Error(`Bun ${version}'s signed SHASUMS256.txt lists no ${name}.zip, so libuild cannot check its runtime for ${target}.`);
   const zip = await download(`${release}/${name}.zip`);
   if (sha256Of(zip) !== listed) {
-    throw new Error(`${release}/${name}.zip is not the file Bun's SHASUMS256.txt lists (sha256 ${listed}, downloaded ${sha256Of(zip)}). Nothing was built from it.`);
+    throw new Error(`${release}/${name}.zip is not the file Bun's signed SHASUMS256.txt lists (sha256 ${listed}, downloaded ${sha256Of(zip)}). Nothing was built from it.`);
   }
   const runtime = unzipFile(zip, (entry) => entry === `${name}/bun` || entry === `${name}/bun.exe`);
   if (runtime === null) throw new Error(`${name}.zip from Bun ${version} has no ${name}/bun in it.`);
@@ -731,7 +852,7 @@ export async function compile(cwd: string, targetArgs: string[] = [], all = fals
       released.set(target, "unchecked: a canary has no published checksums");
       return bunRuntime(target, version, cwd, scratch);
     }
-    released.set(target, `sha256 ${checked.sha256}, as released`);
+    released.set(target, `sha256 ${checked.sha256}, in checksums signed by Bun's release key`);
     return checked.path;
   };
   // --aot binaries too: Bun's refuses BUN_OPTIONS --preload only until it
