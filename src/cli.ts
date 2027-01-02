@@ -4,7 +4,7 @@ import * as FS from "fs/promises";
 import * as Path from "path";
 import { build, publish, stage } from "./internal/libuild.ts";
 import { resolveTestTargets, runTests, type Platform } from "./internal/test-runner.ts";
-import { archive, compile, formula, verify } from "./internal/release.ts";
+import { archive, compile, formula, verify, type VerifyOptions } from "./internal/release.ts";
 
 // =============================================================================
 // Publish argument validation
@@ -189,7 +189,10 @@ program
   .argument("<binaries...>", "The binaries to check")
   .option("--repo <owner/name>", "The repository whose workflows attested the release (uses gh attestation verify)")
   .option("--sums <path>", "A SHA256SUMS.binaries to check against")
-  .action((files: string[], options: { repo?: string; sums?: string }) => reported(() => verify(files, options))());
+  .option("--signer-workflow <workflow>", "With --repo, only attestations made by this workflow (owner/name/.github/workflows/release.yml)")
+  .option("--source-ref <ref>", "With --repo, only attestations made for this ref (refs/tags/v1.0.0)")
+  .option("--deny-self-hosted-runners", "With --repo, not attestations made on self-hosted runners")
+  .action((files: string[], options: VerifyOptions) => reported(() => verify(files, options))());
 
 program
   .command("formula")

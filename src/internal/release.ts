@@ -1082,10 +1082,29 @@ export const binarySha256 = (binary: Buffer): string => Crypto.createHash("sha25
  * that repository's workflows attested (gh attestation verify, on the
  * binary's comparableBytes). Throws for the first that does not match.
  */
-export async function verify(files: string[], options: {repo?: string; sums?: string}): Promise<void> {
+export interface VerifyOptions {
+  repo?: string;
+  sums?: string;
+  /** With repo: only the attestations this workflow made, as owner/name/.github/workflows/release.yml. */
+  signerWorkflow?: string;
+  /** With repo: only the attestations made for this ref, as refs/tags/v1.0.0. */
+  sourceRef?: string;
+  /** With repo: not the attestations made on self-hosted runners. */
+  denySelfHostedRunners?: boolean;
+}
+
+export async function verify(files: string[], options: VerifyOptions): Promise<void> {
   if (files.length === 0) throw new Error("Name the binaries to check.");
   if ((options.repo === undefined) === (options.sums === undefined)) {
     throw new Error("Check against a repository's attestations (--repo owner/name) or a SHA256SUMS.binaries (--sums path), one of them.");
+  }
+  const strict = [
+    ...(options.signerWorkflow ? ["--signer-workflow", options.signerWorkflow] : []),
+    ...(options.sourceRef ? ["--source-ref", options.sourceRef] : []),
+    ...(options.denySelfHostedRunners ? ["--deny-self-hosted-runners"] : []),
+  ];
+  if (strict.length > 0 && options.repo === undefined) {
+    throw new Error("--signer-workflow, --source-ref and --deny-self-hosted-runners check attestations: use them with --repo.");
   }
   const listed = options.sums === undefined ? null : new Map(
     (await FS.readFile(options.sums, "utf-8")).split(/\r?\n/).filter(Boolean).map((line) => {
@@ -1106,7 +1125,7 @@ export async function verify(files: string[], options: {repo?: string; sums?: st
     try {
       const unsigned = Path.join(scratch, Path.basename(file));
       await FS.writeFile(unsigned, bytes);
-      const checked = await run("gh", ["attestation", "verify", unsigned, "--repo", options.repo!], process.cwd(), true);
+      const checked = await run("gh", ["attestation", "verify", unsigned, "--repo", options.repo!, ...strict], process.cwd(), true);
       if (checked.code !== 0) {
         throw new Error(`${file} (sha256 ${sum} as compared) is not attested by ${options.repo}:\n${checked.output.trim()}`);
       }

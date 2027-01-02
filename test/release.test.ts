@@ -744,6 +744,8 @@ test("compile, archive and formula: a binary that runs alone, packed, with a for
   }
   expect((await quietly(() => verify([Path.join(testDir, "build", target, exe)], {sums: listedSums}))).error).toBeUndefined();
   expect((await quietly(() => verify([Path.join(testDir, "package.json")], {sums: listedSums}))).error).toContain("is not any binary");
+  // The attestation's workflow, ref and runner are for --repo, not a checksum file.
+  expect((await quietly(() => verify([Path.join(testDir, "package.json")], {sums: listedSums, sourceRef: "refs/tags/v1.0.0"}))).error).toContain("use them with --repo");
 
   const written = await quietly(() => formula(testDir));
   if (windows) {
