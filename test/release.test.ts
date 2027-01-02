@@ -1,6 +1,7 @@
 import {test, expect} from "../src/test.ts";
 import * as FS from "fs/promises";
 import * as Path from "path";
+import * as OS from "os";
 import {spawnSync} from "child_process";
 import {createHash, generateKeyPairSync} from "crypto";
 import {pathToFileURL} from "url";
@@ -408,6 +409,47 @@ test("compile carries bytecode by default, which needs ESM for top-level await",
 
   await removeTempDir(testDir);
 }, 180000);
+
+test("a binary carries no path of the machine that built it, and is the same built anywhere", async () => {
+  // A dependency that asks where it is, as undici and TermDOM do: Bun writes
+  // the building machine's path into the bundle for __filename and __dirname.
+  const files = {
+    "bin/where.ts": [
+      "#!/usr/bin/env bun",
+      'import here from "where-dep";',
+      "console.log(JSON.stringify({...here, filename: import.meta.filename, dirname: import.meta.dirname, self: __filename}));",
+      "",
+    ].join("\n"),
+    "node_modules/where-dep/package.json": JSON.stringify({name: "where-dep", version: "1.0.0", main: "index.js"}),
+    "node_modules/where-dep/index.js": "module.exports = {depFilename: __filename, depDirname: __dirname};\n",
+  };
+  const exe = process.platform === "win32" ? "where.exe" : "where";
+  const builds: Array<{dir: string; bytes: Buffer}> = [];
+  for (const mode of [{}, {bytecode: false}, ...(process.platform === "win32" ? [] : [{aot: true}])] as const) {
+    const built: Buffer[] = [];
+    for (const name of ["where-a", "where-somewhere-else"]) {
+      const dir = await createTempDir(name);
+      await writeProject(dir, {bin: {where: "bin/where.ts"}}, files);
+      expect((await quietly(() => compile(dir, [], false, mode))).error).toBeUndefined();
+      const binary = Path.join(dir, "build", hostTarget(), exe);
+      const bytes = await FS.readFile(binary);
+      // Nothing of the directory it was built in, in any form Bun writes it.
+      // (--aot keeps its entry point's source path, for code from disk: Bun's.)
+      for (const form of "aot" in mode ? [] : [dir, await FS.realpath(dir), dir.replace(/\\/g, "/")]) {
+        expect(bytes.includes(Buffer.from(form))).toBe(false);
+      }
+      const seen = JSON.parse(spawnSync(binary, [], {encoding: "utf-8", cwd: OS.tmpdir()}).stdout);
+      // What import.meta says at run time, for the program and its dependencies.
+      if (!("aot" in mode)) expect(seen.self).toBe(seen.filename);
+      expect(seen.depFilename).toBe(seen.self);
+      expect(seen.depDirname).toBe(seen.dirname);
+      built.push(bytes);
+      builds.push({dir, bytes});
+    }
+    if (!("aot" in mode)) expect(built[0].equals(built[1])).toBe(true);
+  }
+  for (const {dir} of builds) await removeTempDir(dir);
+}, 600000);
 
 test("a compiled binary reads no .env or bunfig.toml where it runs, even with --allow-bun-env", async () => {
   const testDir = await createTempDir("compile-autoload");

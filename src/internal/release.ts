@@ -962,6 +962,15 @@ export async function compile(cwd: string, targetArgs: string[] = [], all = fals
           if (aot) args.push("--aot");
           else if (bytecode) args.push("--bytecode", "--format=esm");
           if (aotCodeFromDisk) args.push("--aot-allow-code-from-disk");
+          // Bun writes each module's path on the building machine into the
+          // binary as __filename and __dirname (/Users/you/project/...): a
+          // path no other machine has, which made the binary depend on where
+          // it was built. They are what import.meta.filename and .dirname are
+          // at run time instead: the program's path in Bun's embedded files.
+          const windows = target.startsWith("windows");
+          const root = windows ? "B:\\~BUN\\root" : "/$bunfs/root";
+          const self = aot ? Path.basename(entry) : `${bin.name}${windows ? ".exe" : ""}`;
+          args.push(`--define=__filename=${JSON.stringify(`${root}${windows ? "\\" : "/"}${self}`)}`, `--define=__dirname=${JSON.stringify(root)}`);
           // Whatever the program cannot reach: without --aot, Bun's command
           // line and tools; with it, also the APIs the program never names.
           // Not with --allow-bun-env, whose BUN_BE_BUN is that command line.
