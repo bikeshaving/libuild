@@ -86,6 +86,7 @@ An import with `{type: "file"}` gives the file's path as a string; nothing is re
 - **Dist package.json**: Clean consumer-ready version with root-relative paths
 - **Bin paths**: Automatically transformed from `src/` references to built artifacts
 - **Exports field**: Generated for every library entry point, types first; programs are left out
+- **npm-shrinkwrap.json, for an application**: a package with a `bin` and nothing to import (every export is `package.json` or a `.d.ts`) ships the dependency tree its lockfile tested: `bun.lock`, `package-lock.json` or `npm-shrinkwrap.json`, the nearest at or above the package (a workspace's `bun.lock` at the root works), production dependencies only, each with its integrity hash. npm installs exactly that tree for `npm install -g` and `npx`, nested under the package, so the provenance of the package covers what it runs. A library gets none, as npm advises, so that its consumers can share its dependencies. Check it before publishing with `libuild build` and `npm pack dist`. Bun ignores a dependency's shrinkwrap: `bun add -g` and `bunx` resolve the ranges afresh.
 
 ## Examples
 

@@ -14,6 +14,7 @@ import {litestStripPlugin} from "../plugins/litest.js";
 import {dtsPlugin, typeScriptAvailable} from "../plugins/dts.js";
 import {assetImportsPlugin, type AssetRecord} from "../plugins/assets.ts";
 import {bunShebangFlags, unsafeFlag} from "./shebang.ts";
+import {isApplication, shrinkwrapFor} from "./shrinkwrap.ts";
 
 // Generate runtime detection banner for bin entries
 function generateRuntimeBanner(pkg: PackageJSON): string {
@@ -1681,6 +1682,23 @@ export async function build(cwd: string, save: boolean = false): Promise<{distPk
         if (!fixedDistPkg.files.includes(pattern)) {
           fixedDistPkg.files.push(pattern);
         }
+      }
+    }
+  }
+
+  // An application ships the dependency tree its lockfile tested, so that
+  // npm installs exactly that tree (see shrinkwrap.ts).
+  if (isApplication(fixedDistPkg)) {
+    const found = await shrinkwrapFor(cwd, fixedDistPkg);
+    if (found === null) {
+      if (Object.keys(fixedDistPkg.dependencies ?? {}).length > 0) {
+        console.warn("⚠️  WARNING: no lockfile, so npm will resolve this application's dependencies afresh on each install (no npm-shrinkwrap.json)");
+      }
+    } else {
+      console.info(`  Writing npm-shrinkwrap.json from ${Path.relative(cwd, found.lockfile)}...`);
+      await FS.writeFile(Path.join(distDir, "npm-shrinkwrap.json"), JSON.stringify(found.shrinkwrap, null, 2) + "\n");
+      if (Array.isArray(fixedDistPkg.files) && !fixedDistPkg.files.includes("npm-shrinkwrap.json")) {
+        fixedDistPkg.files.push("npm-shrinkwrap.json");
       }
     }
   }
