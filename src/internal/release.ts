@@ -969,7 +969,8 @@ export async function compile(cwd: string, targetArgs: string[] = [], all = fals
           // at run time instead: the program's path in Bun's embedded files.
           const windows = target.startsWith("windows");
           const root = windows ? "B:\\~BUN\\root" : "/$bunfs/root";
-          const self = aot ? Path.basename(entry) : `${bin.name}${windows ? ".exe" : ""}`;
+          // Without ".exe" on Windows too, as import.meta.filename is there.
+          const self = aot ? Path.basename(entry) : bin.name;
           args.push(`--define=__filename=${JSON.stringify(`${root}${windows ? "\\" : "/"}${self}`)}`, `--define=__dirname=${JSON.stringify(root)}`);
           // Whatever the program cannot reach: without --aot, Bun's command
           // line and tools; with it, also the APIs the program never names.
